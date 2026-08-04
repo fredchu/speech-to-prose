@@ -231,7 +231,42 @@ def test_silence_hallucination_is_not_valid_evidence(monkeypatch, capsys, tmp_pa
     )
     assert code == 2
     assert envelope["windows"][0]["overlap"] is None
-    assert envelope["windows"][0]["evidence"].startswith("insufficient_distinct_ngrams")
+    # Rejected by the speech-probability gate, not by n-gram count: high
+    # no_speech_prob must disqualify the segment even when logprob is confident.
+    assert envelope["windows"][0]["evidence"].startswith("voiced_audio_too_short")
+
+
+def test_confident_silence_hallucination_with_measured_values_is_rejected(monkeypatch, capsys, tmp_path):
+    """Real measurement: 25s of digital silence transcribed by whisper-large-v3
+    as a fluent 20-character Chinese sentence, no_speech_prob=0.7827 and
+    avg_logprob=-0.0675. It carries far more than MIN_DISTINCT_NGRAMS trigrams
+    and far more than MIN_VOICED_SEC seconds, so only the probability gate can
+    stop it. Guards it against regressing to an OR condition."""
+    hallucination = "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目"
+
+    def confident_silence(_clip, _directory, _output_name, _lang):
+        return {
+            "text": hallucination,
+            "segments": [
+                {
+                    "start": 0,
+                    "end": 30,
+                    "text": hallucination,
+                    "no_speech_prob": 0.7827,
+                    "avg_logprob": -0.0675,
+                }
+            ],
+        }
+
+    # Worst case: the CC at every window happens to match the hallucination, so
+    # overlap would be 1.0 and the track would be accepted if it counted as evidence.
+    texts = [hallucination] * 3
+    code, envelope, _ = run_main(
+        monkeypatch, capsys, tmp_path, texts, asr_runner=confident_silence
+    )
+    assert code == 2
+    assert envelope["windows"][0]["overlap"] is None
+    assert envelope["windows"][0]["evidence"].startswith("voiced_audio_too_short")
 
 
 def test_insufficient_speech_retries_a_cue_rich_window_in_same_region(monkeypatch, capsys, tmp_path):

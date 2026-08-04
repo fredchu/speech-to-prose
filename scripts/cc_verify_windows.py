@@ -298,9 +298,13 @@ def _asr_evidence(payload: dict, cc_text: str) -> tuple[dict | None, str | None]
         ):
             return None, "missing_asr_speech_metadata"
         segment_text = str(segment.get("text", ""))
-        # Whisper skips only when no-speech is high and log probability is low.
+        # Both signals must agree. A confident hallucination is the failure mode
+        # this guard exists to catch: 25s of digital silence transcribes as a
+        # fluent Chinese sentence with no_speech_prob=0.78 *and* avg_logprob=-0.07,
+        # so trusting either signal alone (OR) lets it count as evidence.
         if (
-            (probability < MAX_NO_SPEECH_PROB or average_logprob >= MIN_AVG_LOGPROB)
+            probability < MAX_NO_SPEECH_PROB
+            and average_logprob >= MIN_AVG_LOGPROB
             and end > start
             and normalize_text(segment_text)
         ):

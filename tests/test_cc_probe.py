@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -99,6 +100,11 @@ def test_parse_srt_multiline_and_track_metrics():
     assert cc.track_metrics(cues) == {"cue_count": 2, "time_span": 7.25}
 
 
+def test_parse_srt_allows_arrow_in_cue_text():
+    cues = cc.parse_srt("1\n00:00:01,000 --> 00:00:03,000\nsource --> destination\n")
+    assert cues[0]["text"] == "source --> destination"
+
+
 @pytest.mark.parametrize(
     ("mutate", "reason"),
     [
@@ -119,6 +125,25 @@ def test_healthy_guards_pass_with_actual_values():
     assert reason is None
     assert guards["tail_coverage"]["passed"] is True
     assert guards["cues_per_min"]["value"] == 7.5
+    assert guards["chars_per_min"] == {"value": 33.0, "minimum": 30.0, "passed": True}
+
+
+@pytest.mark.parametrize("text", ["", "x"])
+def test_char_density_rejects_empty_or_one_character_forced_track(text):
+    cues = [{**cue, "text": text} for cue in healthy_cues()]
+    guards, reason = cc.evaluate_guards(cues, 120)
+    assert reason == "char_density_failed"
+    assert guards["chars_per_min"]["passed"] is False
+
+
+def test_contained_overlap_under_ratio_limit_passes():
+    cues = healthy_cues()
+    cues[0] = {**cues[0], "end": 12.0}
+    cues[1] = {**cues[1], "end": 10.0}
+    guards, reason = cc.evaluate_guards(cues, 120)
+    assert reason is None
+    assert guards["timeline"]["monotonic"] is True
+    assert guards["timeline"]["overlap_ratio"] == pytest.approx(1 / 14, abs=1e-6)
 
 
 def test_excessive_overlap_fails_timeline_guard():
@@ -138,7 +163,52 @@ def run_main(monkeypatch, capsys, tmp_path, metadata, *, spoken_lang=None, downl
     code = cc.main(argv)
     output = capsys.readouterr()
     assert output.err == ""
-    return code, json.loads(output.out)
+    envelope = json.loads(output.out)
+    assert set(envelope) == {
+        "decision",
+        "reason",
+        "exit_code",
+        "lang",
+        "track_choice",
+        "guards",
+        "srt_path",
+        "window_verification",
+    }
+    assert envelope["exit_code"] == code
+    return code, envelope
+
+
+def test_cli_parser_accepts_every_specified_flag(tmp_path):
+    args = cc.build_parser().parse_args(
+        [
+            "url",
+            "--out-dir",
+            str(tmp_path),
+            "--spoken-lang",
+            "zh-TW",
+            "--min-tail-coverage",
+            "0.86",
+            "--max-head-start-ratio",
+            "0.04",
+            "--max-gap-sec",
+            "29",
+            "--min-cues-per-min",
+            "4",
+            "--min-chars-per-min",
+            "31",
+            "--max-overlap-ratio",
+            "0.09",
+        ]
+    )
+    assert (
+        args.spoken_lang,
+        args.min_tail_coverage,
+        args.max_head_start_ratio,
+        args.max_gap_sec,
+        args.min_cues_per_min,
+        args.min_chars_per_min,
+        args.max_overlap_ratio,
+    ) == ("zh-TW", 0.86, 0.04, 29.0, 4.0, 31.0, 0.09)
 
 
 def test_unknown_spoken_language_is_exit_2(monkeypatch, capsys, tmp_path):
@@ -156,9 +226,35 @@ def test_empty_subtitles_is_exit_1(monkeypatch, capsys, tmp_path):
     assert (code, envelope["reason"]) == (1, "no_candidate_tracks")
 
 
-def test_unsupported_extractor_is_exit_1(monkeypatch, capsys, tmp_path):
+def test_unsupported_extractor_is_exit_2(monkeypatch, capsys, tmp_path):
     code, envelope = run_main(monkeypatch, capsys, tmp_path, {"extractor_key": "Vimeo", "subtitles": {"en": records()}})
-    assert (code, envelope["reason"]) == (1, "extractor_not_supported")
+    assert (code, envelope["reason"]) == (2, "extractor_not_supported")
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"extractor_key": "Youtube", "subtitles": []},
+        {"extractor_key": "Youtube"},
+        {"subtitles": {}},
+        ["not", "metadata"],
+    ],
+)
+def test_damaged_metadata_shape_is_exit_3(monkeypatch, capsys, tmp_path, metadata):
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata)
+    assert (code, envelope["decision"]) == (3, "error")
+
+
+def test_damaged_duration_shape_is_exit_3(monkeypatch, capsys, tmp_path):
+    metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": []}
+
+    def downloader(_url, _lang, _ext, directory):
+        path = directory / "source.en.srt"
+        path.write_text(srt_for(healthy_cues()), encoding="utf-8")
+        return path
+
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
+    assert (code, envelope["decision"], envelope["reason"]) == (3, "error", "invalid_metadata_shape")
 
 
 def test_healthy_cli_atomically_publishes_srt_and_envelope(monkeypatch, capsys, tmp_path):
@@ -190,6 +286,21 @@ def test_rejected_guard_leaves_no_final_srt(monkeypatch, capsys, tmp_path):
     assert not list(tmp_path.glob("cc.*.srt"))
 
 
+def test_rejected_guard_removes_preexisting_final_srt(monkeypatch, capsys, tmp_path):
+    stale = tmp_path / "cc.en.srt"
+    stale.write_text("stale", encoding="utf-8")
+    metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": 120}
+
+    def downloader(_url, _lang, _ext, directory):
+        path = directory / "source.en.srt"
+        path.write_text(srt_for(healthy_cues()[:3]), encoding="utf-8")
+        return path
+
+    code, _ = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
+    assert code != 0
+    assert not stale.exists()
+
+
 def test_malformed_srt_is_candidate_rejection_not_environment_error(monkeypatch, capsys, tmp_path):
     metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": 120}
 
@@ -213,3 +324,48 @@ def test_download_error_is_single_stdout_envelope(monkeypatch, capsys, tmp_path)
         downloader=lambda *_args: (_ for _ in ()).throw(RuntimeError("network_down")),
     )
     assert (code, envelope["decision"], envelope["reason"]) == (3, "error", "network_down")
+
+
+def test_real_downloader_escapes_language_and_publishes_selected_track(monkeypatch, capsys, tmp_path):
+    metadata = {
+        "extractor_key": "Youtube",
+        "language": "en-AU",
+        "subtitles": {"en-US": records(), "en-GB": records()},
+        "duration": 120,
+    }
+    commands = []
+
+    def fake_run(command):
+        commands.append(command)
+        escaped_lang = command[command.index("--sub-langs") + 1]
+        cues = healthy_cues()
+        if escaped_lang == re.escape("en-GB"):
+            cues.append({"start": 116.0, "end": 120.0, "text": "selected track"})
+        output_dir = Path(command[command.index("-o") + 1]).parent
+        (output_dir / "source.srt").write_text(srt_for(cues), encoding="utf-8")
+
+    monkeypatch.setattr(cc, "_run", fake_run)
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata)
+    assert code == 0
+    assert envelope["track_choice"]["language_key"] == "en-GB"
+    assert {command[command.index("--sub-langs") + 1] for command in commands} == {
+        re.escape("en-US"),
+        re.escape("en-GB"),
+    }
+
+
+def test_invalid_track_language_never_reaches_downloader(monkeypatch, capsys, tmp_path):
+    metadata = {
+        "extractor_key": "Youtube",
+        "language": "en-US",
+        "subtitles": {"en_US": records()},
+        "duration": 120,
+    }
+    called = False
+
+    def downloader(*_args):
+        nonlocal called
+        called = True
+
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
+    assert (code, envelope["reason"], called) == (2, "invalid_track_language", False)

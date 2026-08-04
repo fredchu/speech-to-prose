@@ -18,6 +18,8 @@ DEFAULT_MIN_TAIL_COVERAGE = 0.85
 DEFAULT_MAX_HEAD_START_RATIO = 0.05
 DEFAULT_MAX_GAP_SEC = 30.0
 DEFAULT_MIN_CUES_PER_MIN = 3.0
+# 30 visible chars/min only rejects near-empty forced tracks; calibrate with real negative tracks before raising it.
+DEFAULT_MIN_CHARS_PER_MIN = 30.0
 DEFAULT_MAX_OVERLAP_RATIO = 0.10
 WINDOW_VERIFICATION = "required"
 LANG_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
@@ -67,7 +69,6 @@ def _language_candidates(subtitles: dict, spoken_lang: str) -> tuple[str, list[s
     exact = [key for key in subtitles if _normalize_lang(key) == target]
     if exact:
         return "exact", exact
-    # ponytail: v1 uses primary BCP-47 subtags as families; use language-distance data if real exceptions appear.
     family = target.split("-", 1)[0]
     related = [key for key in subtitles if _normalize_lang(key).split("-", 1)[0] == family]
     return "family", related
@@ -134,20 +135,16 @@ def _seconds(parts: tuple[str, ...]) -> float:
 
 def parse_srt(text: str) -> list[dict]:
     """Parse cue times and text from SRT, rejecting malformed timing rows."""
-    lines = text.lstrip("\ufeff").splitlines()
     cues = []
-    for index, line in enumerate(lines):
-        if "-->" not in line:
-            continue
-        match = TIME_RE.match(line)
+    for block in re.split(r"\r?\n\s*\r?\n", text.lstrip("\ufeff").strip()):
+        lines = block.splitlines()
+        if len(lines) < 2 or not lines[0].strip().isdigit():
+            raise ValueError("malformed_srt_block")
+        match = TIME_RE.match(lines[1])
         if not match:
             raise ValueError("malformed_srt_timing")
-        body = []
-        for following in lines[index + 1 :]:
-            if not following.strip():
-                break
-            body.append(following.strip())
-        cues.append({"start": _seconds(match.groups()[:4]), "end": _seconds(match.groups()[4:]), "text": " ".join(body)})
+        body = " ".join(line.strip() for line in lines[2:])
+        cues.append({"start": _seconds(match.groups()[:4]), "end": _seconds(match.groups()[4:]), "text": body})
     if not cues:
         raise ValueError("no_cues")
     return cues
@@ -168,6 +165,7 @@ def evaluate_guards(
     max_head_start_ratio: float = DEFAULT_MAX_HEAD_START_RATIO,
     max_gap_sec: float = DEFAULT_MAX_GAP_SEC,
     min_cues_per_min: float = DEFAULT_MIN_CUES_PER_MIN,
+    min_chars_per_min: float = DEFAULT_MIN_CHARS_PER_MIN,
     max_overlap_ratio: float = DEFAULT_MAX_OVERLAP_RATIO,
 ) -> tuple[dict, str | None]:
     """Pure structural checks for a parsed cue list."""
@@ -176,12 +174,13 @@ def evaluate_guards(
 
     pairs = list(zip(cues, cues[1:]))
     intervals_valid = all(cue["start"] < cue["end"] for cue in cues)
-    monotonic = all(current["start"] >= previous["start"] and current["end"] >= previous["end"] for previous, current in pairs)
+    monotonic = all(current["start"] >= previous["start"] for previous, current in pairs)
     overlap_ratio = sum(current["start"] < previous["end"] for previous, current in pairs) / max(1, len(pairs))
     tail = cues[-1]["end"] / duration
     head = cues[0]["start"] / duration
     max_gap = max((max(0.0, current["start"] - previous["end"]) for previous, current in pairs), default=0.0)
     density = len(cues) / (duration / 60.0)
+    char_density = sum(len(re.sub(r"\s+", "", cue["text"])) for cue in cues) / (duration / 60.0)
     timeline_passed = intervals_valid and monotonic and overlap_ratio <= max_overlap_ratio
 
     guards = {
@@ -189,6 +188,7 @@ def evaluate_guards(
         "head_start_ratio": {"value": round(head, 6), "maximum": max_head_start_ratio, "passed": head <= max_head_start_ratio},
         "max_internal_gap_sec": {"value": round(max_gap, 3), "maximum": max_gap_sec, "passed": max_gap <= max_gap_sec},
         "cues_per_min": {"value": round(density, 3), "minimum": min_cues_per_min, "passed": density >= min_cues_per_min},
+        "chars_per_min": {"value": round(char_density, 3), "minimum": min_chars_per_min, "passed": char_density >= min_chars_per_min},
         "timeline": {
             "intervals_valid": intervals_valid,
             "monotonic": monotonic,
@@ -203,12 +203,15 @@ def evaluate_guards(
         ("head_start_ratio", "head_coverage_failed"),
         ("max_internal_gap_sec", "max_internal_gap_failed"),
         ("cues_per_min", "cue_density_failed"),
+        ("chars_per_min", "char_density_failed"),
     ]
     return guards, next((reason for key, reason in reasons if not guards[key]["passed"]), None)
 
 
 def download_subtitle(url: str, lang: str, ext: str, directory: Path) -> Path:
     """Download subtitle text only and convert it to SRT."""
+    if not LANG_RE.fullmatch(lang):
+        raise ValueError("invalid_track_language")
     template = str(directory / "source.%(ext)s")
     _run(
         [
@@ -218,7 +221,7 @@ def download_subtitle(url: str, lang: str, ext: str, directory: Path) -> Path:
             "--no-warnings",
             "--write-subs",
             "--sub-langs",
-            lang,
+            re.escape(lang),
             "--sub-format",
             ext,
             "--convert-subs",
@@ -249,24 +252,38 @@ def _envelope(decision: str, reason: str, exit_code: int, lang: str | None, trac
 
 def _validate_thresholds(args) -> None:
     bounded = (("min_tail_coverage", args.min_tail_coverage), ("max_head_start_ratio", args.max_head_start_ratio), ("max_overlap_ratio", args.max_overlap_ratio))
+    thresholds = bounded + (("max_gap_sec", args.max_gap_sec), ("min_cues_per_min", args.min_cues_per_min), ("min_chars_per_min", args.min_chars_per_min))
+    if any(not math.isfinite(value) for _, value in thresholds):
+        raise CliError("thresholds must be finite")
     if any(not 0 <= value <= 1 for _, value in bounded):
         raise CliError("coverage and ratio thresholds must be between 0 and 1")
-    if args.max_gap_sec < 0 or args.min_cues_per_min < 0:
+    if args.max_gap_sec < 0 or args.min_cues_per_min < 0 or args.min_chars_per_min < 0:
         raise CliError("gap and density thresholds must be non-negative")
 
 
 def probe(args) -> tuple[int, dict]:
     _validate_thresholds(args)
     metadata = fetch_metadata(args.url)
-    if metadata.get("extractor_key") != "Youtube":
-        return 1, _envelope("fallback_asr", "extractor_not_supported", 1, args.spoken_lang)
-    subtitles = metadata.get("subtitles") or {}
-    if not isinstance(subtitles, dict) or not subtitles:
+    if not isinstance(metadata, dict):
+        raise RuntimeError("invalid_metadata_shape")
+    extractor = metadata.get("extractor_key")
+    if not isinstance(extractor, str):
+        raise RuntimeError("invalid_metadata_shape")
+    if "subtitles" not in metadata or not isinstance(metadata["subtitles"], dict):
+        raise RuntimeError("invalid_subtitles_shape")
+    subtitles = metadata["subtitles"]
+    if any(not isinstance(key, str) for key in subtitles):
+        raise RuntimeError("invalid_subtitles_shape")
+    if extractor != "Youtube":
+        return 2, _envelope("fallback_asr", "extractor_not_supported", 2, args.spoken_lang)
+    if not subtitles:
         return 1, _envelope("fallback_asr", "no_candidate_tracks", 1, args.spoken_lang)
 
-    lang = args.spoken_lang or metadata.get("language")
-    if not isinstance(lang, str) or not lang.strip():
+    lang = args.spoken_lang if args.spoken_lang is not None else metadata.get("language")
+    if lang is None or isinstance(lang, str) and not lang.strip():
         return 2, _envelope("fallback_asr", "spoken_language_unknown", 2, None)
+    if not isinstance(lang, str):
+        raise RuntimeError("invalid_metadata_shape")
     lang = lang.strip()
     if not LANG_RE.fullmatch(lang):
         return 2, _envelope("fallback_asr", "invalid_spoken_language", 2, lang)
@@ -283,10 +300,13 @@ def probe(args) -> tuple[int, dict]:
     with tempfile.TemporaryDirectory(prefix=".cc-probe-", dir=out_dir) as temp_name:
         temp_root = Path(temp_name)
         for index, key in enumerate(candidate_keys):
+            if not isinstance(key, str) or not LANG_RE.fullmatch(key):
+                choice = {"reason": "invalid_track_language", "language_key": key, "ext": None, "eliminated": []}
+                return 2, _envelope("fallback_asr", "invalid_track_language", 2, lang, choice)
             ext, reason = _format_choice(subtitles[key])
-            if reason:
+            if reason or ext is None:
                 choice = select_track(subtitles, lang)
-                return 2, _envelope("fallback_asr", reason, 2, lang, choice)
+                return 2, _envelope("fallback_asr", reason or "no_supported_subtitle_format", 2, lang, choice)
             candidate_dir = temp_root / str(index)
             candidate_dir.mkdir()
             path = download_subtitle(args.url, key, ext, candidate_dir)
@@ -303,13 +323,17 @@ def probe(args) -> tuple[int, dict]:
         if choice["reason"]:
             return 2, _envelope("fallback_asr", choice["reason"], 2, lang, choice)
         selected_path, cues = downloaded[choice["language_key"]]
+        duration = metadata.get("duration")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+            raise RuntimeError("invalid_metadata_shape")
         guards, reason = evaluate_guards(
             cues,
-            float(metadata.get("duration") or 0),
+            float(duration),
             min_tail_coverage=args.min_tail_coverage,
             max_head_start_ratio=args.max_head_start_ratio,
             max_gap_sec=args.max_gap_sec,
             min_cues_per_min=args.min_cues_per_min,
+            min_chars_per_min=args.min_chars_per_min,
             max_overlap_ratio=args.max_overlap_ratio,
         )
         if reason:
@@ -333,17 +357,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-head-start-ratio", type=float, default=DEFAULT_MAX_HEAD_START_RATIO, help=f"maximum first-cue/duration ratio ({provisional})")
     parser.add_argument("--max-gap-sec", type=float, default=DEFAULT_MAX_GAP_SEC, help=f"maximum internal subtitle gap ({provisional})")
     parser.add_argument("--min-cues-per-min", type=float, default=DEFAULT_MIN_CUES_PER_MIN, help=f"minimum cue density ({provisional})")
+    parser.add_argument("--min-chars-per-min", type=float, default=DEFAULT_MIN_CHARS_PER_MIN, help=f"minimum visible-character density ({provisional})")
     parser.add_argument("--max-overlap-ratio", type=float, default=DEFAULT_MAX_OVERLAP_RATIO, help=f"maximum adjacent-cue overlap ratio ({provisional})")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    args = None
+    existing_artifacts: set[Path] = set()
+    code = 3
     try:
         args = build_parser().parse_args(argv)
+        out_dir = Path(args.out_dir).expanduser()
+        existing_artifacts = set(out_dir.glob("cc.*.srt"))
         code, envelope = probe(args)
-    except (CliError, OSError, RuntimeError, ValueError) as exc:
+    except (CliError, OSError, RuntimeError, TypeError, ValueError) as exc:
         code = 3
         envelope = _envelope("error", str(exc), code, None)
+    finally:
+        if code and args is not None:
+            for path in existing_artifacts | set(Path(args.out_dir).expanduser().glob("cc.*.srt")):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    code = 3
+                    envelope = _envelope("error", f"artifact_cleanup_failed: {exc}", code, None)
     print(json.dumps(envelope, ensure_ascii=False, sort_keys=True))
     return code
 

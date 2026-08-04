@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -116,23 +117,102 @@ def test_transcript_source_is_required(tmp_path, capsys):
     assert "provide either --cc or both --breeze and --vv" in capsys.readouterr().err
 
 
-def test_cc_615_lines_7700_chars_passes_character_gate(tmp_path, monkeypatch):
+def test_cc_615_lines_7761_chars_auto_sizes_token_budget(tmp_path, monkeypatch):
     paths = _files(tmp_path)
     paths["cc"] = tmp_path / "cc.txt"
-    cc = "\n".join(["一" * 332, *(["一" * 11] * 614)])
+    cc = "\n".join(["一" * 393, *(["一" * 11] * 614)])
     assert len(cc.splitlines()) == 615
-    assert len(cc) == 7700
+    assert len(cc) == 7761
     paths["cc"].write_text(cc, encoding="utf-8")
     _patch_preflight_http(monkeypatch)
-    _patch_chat(monkeypatch, {
-        "text": cc,
-        "eval_count": 20,
-        "eval_tps": 3.2,
-        "wall_s": 1.5,
-        "error": None,
-    })
+    calls = []
+    monkeypatch.setattr(
+        prose_local,
+        "ollama_chat",
+        lambda **kwargs: calls.append(kwargs) or {
+            "text": cc,
+            "eval_count": 20,
+            "eval_tps": 3.2,
+            "wall_s": 1.5,
+            "error": None,
+        },
+    )
 
     assert prose_local.main(_cc_argv(paths)) == 0
+    assert calls[0]["max_tokens"] == prose_local.estimate_required_tokens(cc)
+
+
+def test_cc_small_explicit_token_budget_exits_four_before_preflight(tmp_path, monkeypatch):
+    paths = _files(tmp_path)
+    paths["cc"] = tmp_path / "cc.txt"
+    paths["cc"].write_text("一" * 200, encoding="utf-8")
+    monkeypatch.setattr(
+        prose_local, "http_get_json",
+        lambda url, timeout=5: (_ for _ in ()).throw(AssertionError("http called")),
+    )
+
+    error = StringIO()
+    args = prose_local.parse_args(_cc_argv(paths, "--max-tokens", "100"))
+    assert prose_local.run(args, stderr=error) == 4
+    error = error.getvalue()
+    assert "input_chars=200" in error
+    assert "estimated_required_tokens=220" in error
+    assert "max_tokens=100" in error
+    assert "increase --max-tokens" in error and "split" in error
+
+
+def test_asr_small_explicit_token_budget_exits_four_before_preflight(tmp_path, monkeypatch):
+    paths = _files(tmp_path)
+    paths["breeze"].write_text("一" * 200, encoding="utf-8")
+    monkeypatch.setattr(
+        prose_local, "http_get_json",
+        lambda url, timeout=5: (_ for _ in ()).throw(AssertionError("http called")),
+    )
+
+    error = StringIO()
+    args = prose_local.parse_args(_argv(paths, "--max-tokens", "100"))
+    assert prose_local.run(args, stderr=error) == 4
+    error = error.getvalue()
+    assert "input_chars=200" in error
+    assert "estimated_required_tokens=220" in error
+    assert "max_tokens=100" in error
+    assert "increase --max-tokens" in error and "split" in error
+
+
+def test_asr_auto_sizes_and_explicit_token_budget_is_not_overridden(tmp_path, monkeypatch):
+    paths = _files(tmp_path)
+    paths["breeze"].write_text("一" * 5000, encoding="utf-8")
+    _patch_preflight_http(monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        prose_local,
+        "ollama_chat",
+        lambda **kwargs: calls.append(kwargs) or {
+            "text": "一" * 4500,
+            "eval_count": 20,
+            "eval_tps": 3.2,
+            "wall_s": 1.5,
+            "error": None,
+        },
+    )
+
+    assert prose_local.main(_argv(paths)) == 0
+    assert calls.pop()["max_tokens"] == 5500
+
+    paths["breeze"].write_text("一" * 100, encoding="utf-8")
+    monkeypatch.setattr(
+        prose_local,
+        "ollama_chat",
+        lambda **kwargs: calls.append(kwargs) or {
+            "text": "一" * 90,
+            "eval_count": 20,
+            "eval_tps": 3.2,
+            "wall_s": 1.5,
+            "error": None,
+        },
+    )
+    assert prose_local.main(_argv(paths, "--max-tokens", "500")) == 0
+    assert calls.pop()["max_tokens"] == 500
 
 
 def test_infer_error_exits_two(tmp_path, monkeypatch):
@@ -154,9 +234,9 @@ def test_empty_text_exits_two(tmp_path, monkeypatch):
 def test_eval_count_at_max_tokens_exits_two(tmp_path, monkeypatch):
     paths = _files(tmp_path)
     _patch_preflight_http(monkeypatch)
-    _patch_chat(monkeypatch, {"text": "一" * 90, "eval_count": 10, "eval_tps": 1, "wall_s": 1, "error": None})
+    _patch_chat(monkeypatch, {"text": "一" * 90, "eval_count": 111, "eval_tps": 1, "wall_s": 1, "error": None})
 
-    assert prose_local.main(_argv(paths, "--max-tokens", "10")) == 2
+    assert prose_local.main(_argv(paths, "--max-tokens", "111")) == 2
 
 
 def test_long_breeze_exits_four_before_preflight(tmp_path, monkeypatch):

@@ -19,6 +19,7 @@ from scripts import prose_coverage
 
 
 DEFAULT_MODEL = "gemma4:26b"
+DEFAULT_MAX_TOKENS = 4096
 OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
 OLLAMA_PS_URL = "http://localhost:11434/api/ps"
 
@@ -42,7 +43,15 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=os.environ.get("SPEECH_TO_PROSE_LOCAL_MODEL", DEFAULT_MODEL),
         help="Ollama model name",
     )
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help=(
+            "Maximum output tokens. Default: auto-size to at least 4096 using "
+            "1.1 tokens per input character; an explicit value is never increased."
+        ),
+    )
     parser.add_argument("--max-asr-lines", type=int, default=300)
     parser.add_argument(
         "--max-asr-han", type=int, default=6000,
@@ -161,6 +170,12 @@ def write_output(path: str, text: str) -> None:
     out.write_text(text, encoding="utf-8")
 
 
+def estimate_required_tokens(text: str) -> int:
+    # Faithful Chinese prose stays near source length: ~1 token per Han character,
+    # with 10% headroom for punctuation and paragraphing added by the model.
+    return (len(text) * 11 + 9) // 10
+
+
 def run(args: argparse.Namespace, stderr=sys.stderr) -> int:
     # 本次重新產生此音檔成品：最先清既有 out，任何後續失敗（含 input/long-audio/preflight）
     # 都不留 stale 成品 → exit code 為唯一真相源。成功路徑最後重寫 out。
@@ -193,6 +208,24 @@ def run(args: argparse.Namespace, stderr=sys.stderr) -> int:
     except OSError as exc:
         print(f"INPUT_ERROR: {exc}", file=stderr)
         return 2
+
+    input_chars = len(source_text)
+    required_tokens = estimate_required_tokens(source_text)
+    if args.max_tokens is None:
+        args.max_tokens = max(DEFAULT_MAX_TOKENS, required_tokens)
+        print(
+            f"TOKEN_BUDGET: auto max_tokens={args.max_tokens} for input_chars={input_chars}, "
+            f"estimated_required_tokens={required_tokens} (1.1 tokens/input char; floor=4096)",
+            file=stderr,
+        )
+    elif required_tokens > args.max_tokens:
+        print(
+            f"TOKEN_BUDGET_TOO_SMALL: input_chars={input_chars}, "
+            f"estimated_required_tokens={required_tokens}, max_tokens={args.max_tokens}; "
+            f"increase --max-tokens to at least {required_tokens} or split the transcript",
+            file=stderr,
+        )
+        return 4
 
     code = preflight(args.model, stderr=stderr)
     if code:

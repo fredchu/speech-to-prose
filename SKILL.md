@@ -205,7 +205,7 @@ TRANSCRIPT_SOURCE="ASR"
 | Step 2 | `_breeze.txt`+`_vv.txt`／`_en.txt` | `_cc.txt`（單一來源） |
 | Step 3 | 雙版交叉比對 | 單版；標點負擔更重（CC 常無標點）；**剔除 SDH 標記** |
 | Step 3 分段門檻 | 「≤ ~300 行純文字」 | **改以字元數計**——CC 一行一 cue，實測 22 分鐘影片 615 行但僅 7.7k 字元 |
-| Step 3b `--local` | 現行 | **尚不支援**（`prose_local.py` 的 `--breeze`/`--vv` 皆 required；**不得複製同一檔冒充雙路**） |
+| Step 3b `--local` | `--breeze` + `--vv` + `prose_system_prompt.txt` | `--cc` + **`prose_system_prompt_cc.txt`**（單輸入模式；**不得複製同一檔冒充雙路**，runner 已擋） |
 | Step 3.5 名詞查證 | 必跑 | 降為 sidecar `items` 非空才跑 |
 | Step 3.9 / 4.6 | 必跑 | 不變 |
 | Step 4 coverage | 以 ASR 文字為分母 | 以 `_cc.txt` 為分母；**偵測力下降**（自我比值），真正的內容守門在 Step 0.5 ④ |
@@ -328,17 +328,40 @@ CC 路徑的額外規則：
 
 **觸發**：用戶說 `--local` /「用本地」/「離線」。預設仍走 Step 3 雲端（潤飾較精）；本地模式省雲端額度、可離線，忠實度足夠但潤飾略淺（gemma4:26b 對拍實測 coverage 0.91、ASR 諧音/英文術語修正達標、繁中乾淨、~43s/短段）。
 
-**範圍**：v1 **只支援短音檔**（Breeze ≤ ~300 行純文字）。長音檔 runner 直接回 exit 4——**不要硬切**，告知用戶本地模式 v1 不支援長音檔、請改雲端（長音檔分段 local 待 v2，需先拿 2-3 長樣本對拍）。
+**範圍**：v1 **只支援短音檔**。長度門檻依路徑不同，超過一律回 exit 4——**不要硬切**，告知用戶改雲端（長音檔分段 local 待 v2，需先拿 2-3 長樣本對拍）：
+
+| 路徑 | 門檻 |
+|---|---|
+| ASR | `--max-asr-lines` 300 行 / `--max-asr-han` 6000 漢字 |
+| CC | `--max-cc-chars` 12000 字元（**不看行數**） |
 
 **執行**（deterministic runner，重用 srt 的 ollama_llm.py，模型可換）：
 ```bash
 SP_DIR="${SPEECH_TO_PROSE_DIR:-$HOME/.claude/skills/speech-to-prose}"
+# ASR 路徑（雙來源）
 python3 "$SP_DIR/scripts/prose_local.py" \
     --breeze "$WORK/_breeze.txt" --vv "$WORK/_vv.txt" \
     --system "$SP_DIR/scripts/prose_system_prompt.txt" \
     --out "$WORK/<簡短名稱>_prose.md"
+
+# CC 路徑（單一來源，**必須配 CC 專用 prompt**）
+python3 "$SP_DIR/scripts/prose_local.py" \
+    --cc "$TRANSCRIPT_TXT" \
+    --system "$SP_DIR/scripts/prose_system_prompt_cc.txt" \
+    --out "$WORK/<簡短名稱>_prose.md"
 # 模型預設 gemma4:26b，可用 SPEECH_TO_PROSE_LOCAL_MODEL 覆寫
 ```
+
+> ⚠️ **CC 路徑不要用 `prose_system_prompt.txt`**：那份從第一行就假設雙路 ASR，還要求「用兩版交叉判斷修諧音誤認」。
+> 人工字幕沒有諧音誤認可修，那條指示會鼓勵模型改動本來就正確的文字。`prose_system_prompt_cc.txt` 已改成
+> 補標點／分段／剔除 SDH 標記，並明寫「不要以諧音為由改字」。
+>
+> ⚠️ **不得把同一份 CC 同時餵給 `--breeze` 與 `--vv`** 來繞過單輸入限制——那會讓模型以為有兩個獨立來源可交叉比對，
+> 反而調解出原本不存在的差異。runner 已擋（兩組參數互斥）。
+
+**token 預算**：`--max-tokens` 未指定時**依輸入自動推導**為 `max(4096, 輸入字元 × 1.1)`；明確指定時絕不調高，
+若不足會在**呼叫模型前**回 exit 4 並告知需要多少。faithful 整理的輸出長度約等於輸入，
+沿用固定 4096 會讓超過約 3500 字的素材必然截斷（實測 EP219 7761 字曾因此 exit 2）。
 
 **fail-closed（離線契約，不偷上雲）**：依 exit code 處理，**任何非 0 都不自動打雲端**：
 - `0`：成功（runner 內已含 coverage gate + 簡體掃描 + 去 code fence），直接進 Step 5，**不必再跑 Step 4**。

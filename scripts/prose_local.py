@@ -22,8 +22,8 @@ DEFAULT_MODEL = "gemma4:26b"
 OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
 OLLAMA_PS_URL = "http://localhost:11434/api/ps"
 
-# ponytail: warning-only charset catches common Simplified output; upgrade to OpenCC
-# if this becomes a blocking validation gate.
+# This warning-only character list catches common Simplified output. Use OpenCC
+# before promoting it to a blocking validation gate.
 SIMPLIFIED_CHARS = set(
     "这们说为对会个国过时来样发经学体开关现见实长"
     "简转语话请让读写听后里"
@@ -32,8 +32,9 @@ SIMPLIFIED_CHARS = set(
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Local Ollama prose runner for speech-to-prose.")
-    parser.add_argument("--breeze", required=True, help="Breeze ASR plain text path")
-    parser.add_argument("--vv", required=True, help="VibeVoice ASR plain text path")
+    parser.add_argument("--breeze", help="Breeze ASR plain text path (use with --vv)")
+    parser.add_argument("--vv", help="VibeVoice ASR plain text path (use with --breeze)")
+    parser.add_argument("--cc", help="Single human-caption plain text path (instead of --breeze/--vv)")
     parser.add_argument("--system", required=True, help="System prompt path")
     parser.add_argument("--out", required=True, help="Output .md path")
     parser.add_argument(
@@ -47,8 +48,19 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--max-asr-han", type=int, default=6000,
         help="長音檔兜底：Breeze 漢字數超過此值也判長音檔（防單段無換行逃過 line gate）",
     )
+    parser.add_argument(
+        "--max-cc-chars", type=int, default=12000,
+        help="CC 長音檔門檻：字元數超過此值判長音檔；不計 cue 行數（預設 12000）",
+    )
     parser.add_argument("--json", action="store_true", help="Reserved for future use")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    has_cc = args.cc is not None
+    has_asr = args.breeze is not None or args.vv is not None
+    if has_cc and has_asr:
+        parser.error("--cc cannot be combined with --breeze or --vv")
+    if not has_cc and not (args.breeze is not None and args.vv is not None):
+        parser.error("provide either --cc or both --breeze and --vv")
+    return args
 
 
 def http_get_json(url: str, timeout: int = 5) -> dict:
@@ -122,6 +134,14 @@ def build_user_input(breeze: str, vv: str) -> str:
     )
 
 
+def build_cc_user_input(cc: str) -> str:
+    return (
+        "【人工字幕逐字稿（單一來源）】\n"
+        f"{cc}\n\n"
+        "請依系統指示，把上面的人工字幕整理成一篇忠於原話的繁體中文短文。"
+    )
+
+
 def simplified_chars(text: str) -> str:
     return "".join(sorted(set(text) & SIMPLIFIED_CHARS))
 
@@ -146,22 +166,29 @@ def run(args: argparse.Namespace, stderr=sys.stderr) -> int:
     # 都不留 stale 成品 → exit code 為唯一真相源。成功路徑最後重寫 out。
     Path(args.out).unlink(missing_ok=True)
     try:
-        breeze = Path(args.breeze).read_text(encoding="utf-8")
-    except OSError as exc:
-        print(f"INPUT_ERROR: {exc}", file=stderr)
-        return 2
-
-    line_count = len(breeze.splitlines())
-    han_count = sum(1 for c in breeze if 0x4E00 <= ord(c) <= 0x9FFF)
-    if line_count > args.max_asr_lines or han_count > args.max_asr_han:
-        print(
-            f"LONG_AUDIO: {line_count} lines / {han_count} han > limit, local v1 unsupported",
-            file=stderr,
-        )
-        return 4
-
-    try:
-        vv = Path(args.vv).read_text(encoding="utf-8")
+        if args.cc is not None:
+            source_text = Path(args.cc).read_text(encoding="utf-8")
+            user_input = build_cc_user_input(source_text)
+            if len(source_text) > args.max_cc_chars:
+                print(
+                    f"LONG_AUDIO: {len(source_text)} chars > max_cc_chars={args.max_cc_chars}, "
+                    "local v1 unsupported",
+                    file=stderr,
+                )
+                return 4
+        else:
+            breeze = Path(args.breeze).read_text(encoding="utf-8")
+            source_text = breeze
+            line_count = len(breeze.splitlines())
+            han_count = sum(1 for c in breeze if 0x4E00 <= ord(c) <= 0x9FFF)
+            if line_count > args.max_asr_lines or han_count > args.max_asr_han:
+                print(
+                    f"LONG_AUDIO: {line_count} lines / {han_count} han > limit, local v1 unsupported",
+                    file=stderr,
+                )
+                return 4
+            vv = Path(args.vv).read_text(encoding="utf-8")
+            user_input = build_user_input(breeze, vv)
         system = Path(args.system).read_text(encoding="utf-8")
     except OSError as exc:
         print(f"INPUT_ERROR: {exc}", file=stderr)
@@ -174,7 +201,7 @@ def run(args: argparse.Namespace, stderr=sys.stderr) -> int:
     try:
         result = ollama_chat(
             system=system,
-            user=build_user_input(breeze, vv),
+            user=user_input,
             model=args.model,
             max_tokens=args.max_tokens,
             temperature=0.1,
@@ -200,7 +227,7 @@ def run(args: argparse.Namespace, stderr=sys.stderr) -> int:
         print(f"TRUNCATED: eval_count={eval_count} >= max_tokens={args.max_tokens}", file=stderr)
         return 2
 
-    coverage = prose_coverage.assess(breeze, text)
+    coverage = prose_coverage.assess(source_text, text)
     ratio = coverage["ratio"]
     if ratio < 0.6 or ratio > 1.3:
         rejected = f"{args.out}.rejected"

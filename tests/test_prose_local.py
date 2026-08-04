@@ -31,6 +31,15 @@ def _argv(paths: dict[str, Path], *extra: str) -> list[str]:
     ]
 
 
+def _cc_argv(paths: dict[str, Path], *extra: str) -> list[str]:
+    return [
+        "--cc", str(paths["cc"]),
+        "--system", str(paths["system"]),
+        "--out", str(paths["out"]),
+        *extra,
+    ]
+
+
 def _patch_preflight_http(monkeypatch):
     def fake_get(url, timeout=5):
         if url == prose_local.OLLAMA_TAGS_URL:
@@ -55,6 +64,75 @@ def test_normal_text_writes_output_and_exits_zero(tmp_path, monkeypatch):
 
     assert code == 0
     assert paths["out"].read_text(encoding="utf-8") == "一" * 90
+
+
+def test_cc_single_input_runs_without_asr_pair(tmp_path, monkeypatch):
+    paths = _files(tmp_path)
+    paths["cc"] = tmp_path / "cc.txt"
+    paths["cc"].write_text("人工字幕內容" * 20, encoding="utf-8")
+    _patch_preflight_http(monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        prose_local,
+        "ollama_chat",
+        lambda **kwargs: calls.append(kwargs) or {
+            "text": "人工字幕內容" * 18,
+            "eval_count": 20,
+            "eval_tps": 3.2,
+            "wall_s": 1.5,
+            "error": None,
+        },
+    )
+
+    assert prose_local.main(_cc_argv(paths)) == 0
+    assert len(calls) == 1
+    assert "人工字幕逐字稿（單一來源）" in calls[0]["user"]
+    assert "Breeze" not in calls[0]["user"]
+    assert "VibeVoice" not in calls[0]["user"]
+
+
+def test_cc_cannot_be_combined_with_asr_pair(tmp_path, capsys):
+    paths = _files(tmp_path)
+    paths["cc"] = tmp_path / "cc.txt"
+    paths["cc"].write_text("人工字幕", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        prose_local.main(_argv(paths, "--cc", str(paths["cc"])))
+
+    assert exc.value.code == 2
+    assert "--cc cannot be combined" in capsys.readouterr().err
+
+
+def test_transcript_source_is_required(tmp_path, capsys):
+    paths = _files(tmp_path)
+
+    with pytest.raises(SystemExit) as exc:
+        prose_local.main([
+            "--system", str(paths["system"]),
+            "--out", str(paths["out"]),
+        ])
+
+    assert exc.value.code == 2
+    assert "provide either --cc or both --breeze and --vv" in capsys.readouterr().err
+
+
+def test_cc_615_lines_7700_chars_passes_character_gate(tmp_path, monkeypatch):
+    paths = _files(tmp_path)
+    paths["cc"] = tmp_path / "cc.txt"
+    cc = "\n".join(["一" * 332, *(["一" * 11] * 614)])
+    assert len(cc.splitlines()) == 615
+    assert len(cc) == 7700
+    paths["cc"].write_text(cc, encoding="utf-8")
+    _patch_preflight_http(monkeypatch)
+    _patch_chat(monkeypatch, {
+        "text": cc,
+        "eval_count": 20,
+        "eval_tps": 3.2,
+        "wall_s": 1.5,
+        "error": None,
+    })
+
+    assert prose_local.main(_cc_argv(paths)) == 0
 
 
 def test_infer_error_exits_two(tmp_path, monkeypatch):

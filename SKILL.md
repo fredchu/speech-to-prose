@@ -112,9 +112,18 @@ yt-dlp --skip-download --no-playlist --no-warnings -J "<url>" \
 
 ```bash
 yt-dlp --skip-download --print "%(language)s" "<url>"   # 常為 NA，不可依賴
-# 都拿不到 → 抓 30 秒做 LID。省略 --language 才是自動偵測（--language None 是非法值，argparse 會拒絕）
-mlx_whisper "<30秒切片>" --model mlx-community/whisper-large-v3-mlx --output-format txt
+
+# 都拿不到 → 音訊 LID。④ 的內容守門一定會用到完整音檔，所以在這裡就一次下載完，
+# 切 30 秒出來做 LID —— 不要為了 LID 另外下載一次片段。
+yt-dlp -x --audio-format m4a -o "$WORK/audio.%(ext)s" "<url>"
+ffmpeg -hide_banner -loglevel error -y -i "$WORK/audio.m4a" -ss 60 -t 30 "$WORK/_lid.wav"
+# 省略 --language 才是自動偵測（--language None 是非法值，argparse 會拒絕）
+mlx_whisper "$WORK/_lid.wav" --model mlx-community/whisper-large-v3-mlx \
+    --output-format txt --output-dir "$WORK" --output-name _lid
 ```
+
+> 中文音檔的 LID 輸出會是**簡體**，那是 whisper 的正常行為，不代表 CC 軌有問題
+> ——內容守門自己會做 OpenCC 正規化再比對。
 
 > CC 文字的字元分布**不能**取代音訊 LID：「英文音訊 + 中文翻譯軌」的 CC 就是中文，
 > 字元分布看起來完全合理。要辨別原話語言只能碰音訊。
@@ -154,9 +163,10 @@ CC_SRT=$(python3 -c "import json,sys; print(json.load(sys.stdin)['srt_path'])" \
 （散文本來就由 CC 生成，比值必然接近 1）。所以必須再比對內容：
 
 ```bash
-# 需要完整音檔。不可用 yt-dlp --download-sections 切窗：切點對齊 keyframe，
-# 實測請求 25 秒實得 34.99 秒且起點不定，會讓比對靜默失準（無錯誤訊號，只看到重合度偏低）
-yt-dlp -x --audio-format m4a -o "$WORK/audio.%(ext)s" "<url>"
+# 完整音檔應該在 ② 就下載好了；若 ② 是靠用戶明示或 metadata 拿到語言而沒下載，這裡才補。
+# 不可用 yt-dlp --download-sections 切窗：切點對齊 keyframe，實測請求 25 秒實得 34.99 秒
+# 且起點不定，會讓比對靜默失準（無錯誤訊號，只看到重合度偏低）。
+[ -f "$WORK/audio.m4a" ] || yt-dlp -x --audio-format m4a -o "$WORK/audio.%(ext)s" "<url>"
 DUR=$(yt-dlp --skip-download --print "%(duration)s" "<url>")
 python3 "$SP_DIR/scripts/cc_verify_windows.py" \
     --srt "$CC_SRT" --audio "$WORK/audio.m4a" --duration "$DUR" --lang "<②的語言>"

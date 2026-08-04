@@ -13,12 +13,23 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
+try:
+    import opencc
+except ImportError:
+    opencc = None
+
 
 DEFAULT_WINDOWS = 3
 DEFAULT_WINDOW_SEC = 25.0
 DEFAULT_MIN_OVERLAP = 0.5
 DEFAULT_EDGE_RATIO = 0.05
+MAX_ATTEMPTS_PER_REGION = 3
+MIN_DISTINCT_NGRAMS = 3
+MAX_NO_SPEECH_PROB = 0.6
+MIN_AVG_LOGPROB = -1.0
+MIN_VOICED_SEC = 1.0
 MODEL = "mlx-community/whisper-large-v3-mlx"
+NORMALIZATION = "opencc_s2twp+unicode_casefold"
 LANG_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
 TIME_RE = re.compile(
     r"^\s*(\d+):([0-5]\d):([0-5]\d)[,.](\d{1,3})\s*-->\s*"
@@ -33,6 +44,9 @@ class CliError(Exception):
 class EnvelopeParser(argparse.ArgumentParser):
     def error(self, message):
         raise CliError(message)
+
+
+_OPENCC = opencc.OpenCC("s2twp") if opencc is not None else None
 
 
 def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -100,12 +114,21 @@ def _is_cjk(char: str) -> bool:
     )
 
 
+def _is_han(char: str) -> bool:
+    code = ord(char)
+    return 0x3400 <= code <= 0x4DBF or 0x4E00 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF or 0x20000 <= code <= 0x2EBEF
+
+
 def _is_latin(char: str) -> bool:
     return char.isalpha() and "LATIN" in unicodedata.name(char, "")
 
 
 def normalize_text(text: str) -> str:
-    """Keep CJK, Latin letters, and numbers; casefold Latin consistently."""
+    """Canonicalize Chinese, then keep CJK/Latin/numbers and casefold Latin."""
+    if any(_is_han(char) for char in text):
+        if _OPENCC is None:
+            raise RuntimeError("opencc_unavailable_for_chinese_normalization")
+        text = _OPENCC.convert(text)
     output = []
     for char in text:
         if _is_cjk(char) or unicodedata.category(char).startswith("N"):
@@ -114,7 +137,6 @@ def normalize_text(text: str) -> str:
             output.append(char.casefold())
         else:
             output.append(" ")
-    # Unicode filtering/casefold is the v1 ceiling; add OpenCC only with zh-CN/TW fixtures proving the need.
     return " ".join("".join(output).split())
 
 
@@ -135,8 +157,7 @@ def _ngrams(items, size: int) -> list:
     return [tuple(items[index : index + size]) for index in range(len(items) - size + 1)]
 
 
-def ngram_overlap(asr_text: str, cc_text: str) -> tuple[float, str]:
-    """Return ASR-in-CC directional containment and the chosen n-gram mode."""
+def _ngram_details(asr_text: str, cc_text: str) -> tuple[float, str, int]:
     asr, cc = normalize_text(asr_text), normalize_text(cc_text)
     cjk = sum(_is_cjk(char) for char in asr)
     latin = sum(_is_latin(char) for char in asr)
@@ -150,7 +171,60 @@ def ngram_overlap(asr_text: str, cc_text: str) -> tuple[float, str]:
         cc_grams = set(_ngrams(_latin_tokens(cc), 2))
     if not asr_grams:
         raise ValueError("insufficient_asr_text")
-    return sum(gram in cc_grams for gram in asr_grams) / len(asr_grams), mode
+    distinct = len(set(asr_grams))
+    if distinct < MIN_DISTINCT_NGRAMS:
+        raise ValueError(f"insufficient_distinct_ngrams:{distinct}<{MIN_DISTINCT_NGRAMS}")
+    return sum(gram in cc_grams for gram in asr_grams) / len(asr_grams), mode, distinct
+
+
+def ngram_overlap(asr_text: str, cc_text: str) -> tuple[float, str]:
+    """Return ASR-in-CC containment after requiring non-trivial evidence."""
+    overlap, mode, _distinct = _ngram_details(asr_text, cc_text)
+    return overlap, mode
+
+
+def _unsupported_script(text: str) -> bool:
+    return any(char.isalpha() and not (_is_cjk(char) or _is_latin(char)) for char in text)
+
+
+def _cue_is_rich(text: str) -> bool:
+    try:
+        _ngram_details(text, text)
+        return True
+    except ValueError:
+        return False
+
+
+def candidate_windows(
+    cues: list[dict], duration: float, count: int, window_sec: float, edge_ratio: float
+) -> list[list[tuple[float, float, str]]]:
+    """Find up to three cue-rich windows near each head/middle/tail anchor."""
+    nominal = calculate_windows(duration, count, window_sec, edge_ratio)
+    if duration <= min(window_sec, duration) * count:
+        return [[(*span, cc_text_for_window(cues, *span))] if _cue_is_rich(cc_text_for_window(cues, *span)) else [] for span in nominal]
+    centers = [(start + end) / 2 for start, end in nominal]
+    boundaries = [0.0] + [(left + right) / 2 for left, right in zip(centers, centers[1:])] + [duration]
+    groups = []
+    length = min(window_sec, duration)
+    for index, (nominal_start, _nominal_end) in enumerate(nominal):
+        lower = boundaries[index]
+        upper = max(lower, boundaries[index + 1] - length)
+        starts = [nominal_start]
+        for cue in cues:
+            midpoint = (cue["start"] + cue["end"]) / 2
+            if boundaries[index] <= midpoint <= boundaries[index + 1]:
+                starts.append(min(max(midpoint - length / 2, lower), upper))
+        starts = sorted(set(round(start, 6) for start in starts), key=lambda start: abs(start - nominal_start))
+        candidates = []
+        for start in starts:
+            end = min(duration, start + length)
+            text = cc_text_for_window(cues, start, end)
+            if _cue_is_rich(text) and all(abs(start - existing[0]) >= length / 2 for existing in candidates):
+                candidates.append((start, end, text))
+            if len(candidates) == MAX_ATTEMPTS_PER_REGION:
+                break
+        groups.append(candidates)
+    return groups
 
 
 def cut_audio_window(audio_path: Path, output_path: Path, start_sec: float, end_sec: float) -> None:
@@ -176,7 +250,7 @@ def cut_audio_window(audio_path: Path, output_path: Path, start_sec: float, end_
         raise RuntimeError("audio_window_missing")
 
 
-def run_asr(audio_path: Path, output_dir: Path, output_name: str, lang: str | None = None) -> str:
+def run_asr(audio_path: Path, output_dir: Path, output_name: str, lang: str | None = None) -> dict:
     """Transcribe one window with mlx_whisper; kept separate for test substitution."""
     command = [
         "mlx_whisper",
@@ -184,7 +258,7 @@ def run_asr(audio_path: Path, output_dir: Path, output_name: str, lang: str | No
         "--model",
         MODEL,
         "--output-format",
-        "txt",
+        "json",
         "--output-dir",
         str(output_dir),
         "--output-name",
@@ -194,13 +268,58 @@ def run_asr(audio_path: Path, output_dir: Path, output_name: str, lang: str | No
         # mlx_whisper accepts language codes, not locale/script BCP-47 tags.
         command.extend(["--language", lang.split("-", 1)[0].lower()])
     _run(command)
-    output_path = output_dir / f"{output_name}.txt"
+    output_path = output_dir / f"{output_name}.json"
     if not output_path.is_file():
         raise RuntimeError("asr_output_missing")
-    text = output_path.read_text(encoding="utf-8").strip()
-    if not text:
-        raise RuntimeError("asr_output_empty")
-    return text
+    try:
+        payload = json.loads(output_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError("asr_output_invalid_json") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str) or not isinstance(payload.get("segments"), list):
+        raise RuntimeError("asr_output_invalid_schema")
+    return payload
+
+
+def _asr_evidence(payload: dict, cc_text: str) -> tuple[dict | None, str | None]:
+    text = payload["text"].strip()
+    if _unsupported_script(text):
+        return None, "unsupported_asr_script"
+    voiced_sec = 0.0
+    voiced_text = []
+    for segment in payload["segments"]:
+        if not isinstance(segment, dict):
+            return None, "invalid_asr_segment"
+        probability = segment.get("no_speech_prob")
+        average_logprob = segment.get("avg_logprob")
+        start, end = segment.get("start"), segment.get("end")
+        if not all(
+            isinstance(value, (int, float)) and math.isfinite(value)
+            for value in (probability, average_logprob, start, end)
+        ):
+            return None, "missing_asr_speech_metadata"
+        segment_text = str(segment.get("text", ""))
+        # Whisper skips only when no-speech is high and log probability is low.
+        if (
+            (probability < MAX_NO_SPEECH_PROB or average_logprob >= MIN_AVG_LOGPROB)
+            and end > start
+            and normalize_text(segment_text)
+        ):
+            voiced_sec += end - start
+            voiced_text.append(segment_text)
+    if voiced_sec < MIN_VOICED_SEC:
+        return None, f"voiced_audio_too_short:{round(voiced_sec, 3)}<{MIN_VOICED_SEC}"
+    text = " ".join(voiced_text)
+    try:
+        overlap, mode, distinct = _ngram_details(text, cc_text)
+    except ValueError as exc:
+        return None, str(exc)
+    return {
+        "overlap": round(overlap, 6),
+        "mode": mode,
+        "distinct_asr_ngrams": distinct,
+        "voiced_sec": round(voiced_sec, 3),
+        "asr_chars": len(normalize_text(text).replace(" ", "")),
+    }, None
 
 
 def _envelope(decision: str, reason: str, exit_code: int, windows=None, min_overlap: float = DEFAULT_MIN_OVERLAP) -> dict:
@@ -210,6 +329,7 @@ def _envelope(decision: str, reason: str, exit_code: int, windows=None, min_over
         "exit_code": exit_code,
         "windows": windows or [],
         "min_overlap": min_overlap,
+        "normalization": NORMALIZATION,
     }
 
 
@@ -236,47 +356,64 @@ def verify(args) -> tuple[int, dict]:
     if not audio_path.is_file():
         raise RuntimeError("audio_not_readable")
     cues = parse_srt(srt_path.read_text(encoding="utf-8"))
-    spans = calculate_windows(args.duration, args.windows, args.window_sec, args.edge_ratio)
-    cc_texts = [cc_text_for_window(cues, start, end) for start, end in spans]
-    empty = next((index for index, text in enumerate(cc_texts, 1) if not text), None)
-    if empty is not None:
+    if _unsupported_script(" ".join(cue["text"] for cue in cues)):
+        return 2, _envelope("fallback_asr", "unsupported_cc_script:only_cjk_latin_supported", 2, min_overlap=args.min_overlap)
+    nominal = calculate_windows(args.duration, args.windows, args.window_sec, args.edge_ratio)
+    groups = candidate_windows(cues, args.duration, args.windows, args.window_sec, args.edge_ratio)
+    missing = next((index for index, group in enumerate(groups, 1) if not group), None)
+    if missing is not None:
         windows = [
             {
                 "start_sec": start,
                 "end_sec": end,
                 "overlap": None,
                 "passed": False,
+                "attempts": 0,
+                "evidence": "no_cue_rich_window",
                 "asr_chars": 0,
-                "cc_chars": len(normalize_text(text).replace(" ", "")),
+                "cc_chars": len(normalize_text(cc_text_for_window(cues, start, end)).replace(" ", "")),
             }
-            for (start, end), text in zip(spans, cc_texts)
+            for start, end in nominal
         ]
-        reason = f"window_{empty}_has_no_cc_cue"
-        return 3, _envelope("error", reason, 3, windows, args.min_overlap)
+        return 2, _envelope("fallback_asr", f"window_{missing}_no_cue_rich_window", 2, windows, args.min_overlap)
 
     temp_root = Path(tempfile.mkdtemp(prefix=".cc-verify-windows-"))
     results = []
     try:
-        for index, ((start, end), cc_text) in enumerate(zip(spans, cc_texts), 1):
-            clip = temp_root / f"window_{index}.wav"
-            cut_audio_window(audio_path, clip, start, end)
-            asr_text = run_asr(clip, temp_root, f"window_{index}", args.lang)
-            overlap, _mode = ngram_overlap(asr_text, cc_text)
-            rounded_overlap = round(overlap, 6)
-            results.append(
-                {
-                    "start_sec": start,
-                    "end_sec": end,
-                    "overlap": rounded_overlap,
-                    "passed": rounded_overlap >= args.min_overlap,
-                    "asr_chars": len(normalize_text(asr_text).replace(" ", "")),
+        for index, candidates in enumerate(groups, 1):
+            result = None
+            last_reason = "insufficient_asr_evidence"
+            for attempt, (start, end, cc_text) in enumerate(candidates, 1):
+                clip = temp_root / f"window_{index}_{attempt}.wav"
+                cut_audio_window(audio_path, clip, start, end)
+                payload = run_asr(clip, temp_root, f"window_{index}_{attempt}", args.lang)
+                evidence, last_reason = _asr_evidence(payload, cc_text)
+                if evidence is None:
+                    result = {
+                        "start_sec": start, "end_sec": end, "overlap": None, "passed": False,
+                        "attempts": attempt, "evidence": last_reason,
+                        "asr_chars": len(normalize_text(payload["text"]).replace(" ", "")),
+                        "cc_chars": len(normalize_text(cc_text).replace(" ", "")),
+                    }
+                    if last_reason == "unsupported_asr_script":
+                        break
+                    continue
+                result = {
+                    "start_sec": start, "end_sec": end, "overlap": evidence["overlap"],
+                    "passed": evidence["overlap"] >= args.min_overlap, "attempts": attempt,
+                    "evidence": "sufficient", "asr_chars": evidence["asr_chars"],
                     "cc_chars": len(normalize_text(cc_text).replace(" ", "")),
+                    "ngram_mode": evidence["mode"], "distinct_asr_ngrams": evidence["distinct_asr_ngrams"],
+                    "voiced_sec": evidence["voiced_sec"],
                 }
-            )
+                break
+            results.append(result)
         failed = next((index for index, result in enumerate(results, 1) if not result["passed"]), None)
         if failed is not None:
-            actual = results[failed - 1]["overlap"]
-            reason = f"window_{failed}_overlap_below_minimum:{actual}<{args.min_overlap}"
+            failed_result = results[failed - 1]
+            actual = failed_result["overlap"]
+            reason = (f"window_{failed}_insufficient_asr_evidence:{failed_result['evidence']}" if actual is None
+                      else f"window_{failed}_overlap_below_minimum:{actual}<{args.min_overlap}")
             return 2, _envelope("fallback_asr", reason, 2, results, args.min_overlap)
         return 0, _envelope("use_cc", "verified", 0, results, args.min_overlap)
     finally:
@@ -292,7 +429,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--windows", type=int, default=DEFAULT_WINDOWS)
     parser.add_argument("--window-sec", type=float, default=DEFAULT_WINDOW_SEC)
     parser.add_argument("--min-overlap", type=float, default=DEFAULT_MIN_OVERLAP, help=f"minimum ASR-in-CC containment ({provisional})")
-    parser.add_argument("--lang", help="BCP-47 language; primary subtag passed to mlx_whisper (omit to auto-detect)")
+    parser.add_argument("--lang", help="BCP-47 language; only CJK/Latin-script evidence is supported")
     parser.add_argument("--edge-ratio", type=float, default=DEFAULT_EDGE_RATIO, help=f"fraction avoided at each edge when possible ({provisional})")
     return parser
 

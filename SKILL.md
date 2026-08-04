@@ -178,8 +178,7 @@ python3 "$SP_DIR/scripts/cc_verify_windows.py" \
 （例如傳 `zh` 而軌是 `zh-Hant`），手寫 `cc.<lang>.srt` 會找不到檔。
 
 ```bash
-# CC 路徑（③④ 都 exit 0）：從 ③ 的 envelope 取 srt_path，不要自己 glob 目錄
-CC_SRT=$(python3 -c "import json,sys; print(json.load(sys.stdin)['srt_path'])" < "$WORK/cc_probe_envelope.json")
+# CC 路徑（③④ 都 exit 0）：直接沿用 ③ 之後綁好的 $CC_SRT，不必重讀 envelope
 TRANSCRIPT_SRT="$CC_SRT"
 TRANSCRIPT_TXT="$WORK/_cc.txt"
 TRANSCRIPT_SOURCE="CC"

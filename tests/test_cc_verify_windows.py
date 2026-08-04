@@ -258,11 +258,16 @@ def test_confident_silence_hallucination_with_measured_values_is_rejected(monkey
             ],
         }
 
-    # Worst case: the CC at every window happens to match the hallucination, so
-    # overlap would be 1.0 and the track would be accepted if it counted as evidence.
-    texts = [hallucination] * 3
+    # Worst case: the CC at every window matches the hallucination, so overlap
+    # would be 1.0 and the track accepted if the segment counted as evidence.
+    # The CC must go through srt_text -- asr_texts is ignored once asr_runner is set.
     code, envelope, _ = run_main(
-        monkeypatch, capsys, tmp_path, texts, asr_runner=confident_silence
+        monkeypatch,
+        capsys,
+        tmp_path,
+        [hallucination] * 3,
+        srt_text=srt_for_windows([hallucination] * 3),
+        asr_runner=confident_silence,
     )
     assert code == 2
     assert envelope["windows"][0]["overlap"] is None

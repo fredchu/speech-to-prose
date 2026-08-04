@@ -79,8 +79,11 @@ def parse_srt(text: str) -> list[dict]:
         cues.append({"start": start, "end": end, "text": " ".join(line.strip() for line in lines[2:])})
     if not cues:
         raise ValueError("no_cues")
-    if any(current["start"] < previous["start"] for previous, current in zip(cues, cues[1:])):
-        raise ValueError("non_monotonic_srt")
+    # Sort instead of rejecting: cues are only ever looked up by time range here, so
+    # file order carries no meaning. Judging track structure belongs to cc_probe --
+    # rejecting here made the two scripts disagree, and a real zh-TW track with one
+    # stray out-of-order cue in 270 stalled the whole CC path with a bogus exit 3.
+    cues.sort(key=lambda cue: (cue["start"], cue["end"]))
     return cues
 
 

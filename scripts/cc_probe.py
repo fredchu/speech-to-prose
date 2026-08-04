@@ -22,6 +22,9 @@ DEFAULT_MIN_CUES_PER_MIN = 3.0
 # 30 visible chars/min only rejects near-empty forced tracks; calibrate with real negative tracks before raising it.
 DEFAULT_MIN_CHARS_PER_MIN = 30.0
 DEFAULT_MAX_OVERLAP_RATIO = 0.10
+# A stray out-of-order cue is common in real uploaded tracks; 1 in 270 was measured
+# on a healthy zh-TW track. Tolerate a small fraction, not zero.
+DEFAULT_MAX_NON_MONOTONIC_RATIO = 0.02
 WINDOW_VERIFICATION = "required"
 LANG_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
 TIME_RE = re.compile(
@@ -168,6 +171,7 @@ def evaluate_guards(
     min_cues_per_min: float = DEFAULT_MIN_CUES_PER_MIN,
     min_chars_per_min: float = DEFAULT_MIN_CHARS_PER_MIN,
     max_overlap_ratio: float = DEFAULT_MAX_OVERLAP_RATIO,
+    max_non_monotonic_ratio: float = DEFAULT_MAX_NON_MONOTONIC_RATIO,
 ) -> tuple[dict, str | None]:
     """Pure structural checks for a parsed cue list."""
     if not cues or not math.isfinite(duration) or duration <= 0:
@@ -175,10 +179,16 @@ def evaluate_guards(
 
     pairs = list(zip(cues, cues[1:]))
     intervals_valid = all(cue["start"] < cue["end"] for cue in cues)
-    monotonic = all(current["start"] >= previous["start"] for previous, current in pairs)
+    # Ratio, not all-or-nothing: real tracks carry the occasional stray cue placed
+    # out of file order. One such cue in 270 must not veto an otherwise complete
+    # track -- the reader clamps monotonically anyway.
+    non_monotonic_ratio = sum(current["start"] < previous["start"] for previous, current in pairs) / max(1, len(pairs))
+    monotonic = non_monotonic_ratio <= max_non_monotonic_ratio
     overlap_ratio = sum(current["start"] < previous["end"] for previous, current in pairs) / max(1, len(pairs))
-    tail = cues[-1]["end"] / duration
-    head = cues[0]["start"] / duration
+    # Temporal extent, not the file-order last cue: a stray trailing cue with an
+    # early timestamp would otherwise read as "track stops at 58% of the video".
+    tail = max(cue["end"] for cue in cues) / duration
+    head = min(cue["start"] for cue in cues) / duration
     max_gap = max((max(0.0, current["start"] - previous["end"]) for previous, current in pairs), default=0.0)
     density = len(cues) / (duration / 60.0)
     char_density = sum(len(re.sub(r"\s+", "", cue["text"])) for cue in cues) / (duration / 60.0)
@@ -193,6 +203,8 @@ def evaluate_guards(
         "timeline": {
             "intervals_valid": intervals_valid,
             "monotonic": monotonic,
+            "non_monotonic_ratio": round(non_monotonic_ratio, 6),
+            "max_non_monotonic_ratio": max_non_monotonic_ratio,
             "overlap_ratio": round(overlap_ratio, 6),
             "max_overlap_ratio": max_overlap_ratio,
             "passed": timeline_passed,

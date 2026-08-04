@@ -1,10 +1,11 @@
 ---
 name: speech-to-prose
-version: 0.7.0
+version: 0.8.0
 description: |
   把音檔/影片/YouTube 轉成「忠於原話的繁體中文整理短文」（不是 SRT 字幕；
-  每段開頭帶對齊 ASR 的大概時間戳，預設同時輸出段落帶時間戳的 epub 電子書）。
-  中文影音跑雙路 ASR（Breeze + VibeVoice）整理成繁中散文；**英文（非中文）影音預設產「中英對照版」**
+  每段開頭帶對齊逐字稿的大概時間戳，預設同時輸出段落帶時間戳的 epub 電子書）。
+  YouTube 自帶人工字幕時優先採用（需通過選軌／結構／內容三道守門）以跳過完整 ASR；
+  沒有可用字幕的中文影音跑雙路 ASR（Breeze + VibeVoice）整理成繁中散文；**英文（非中文）影音預設產「中英對照版」**
   （英文在上、繁中翻譯在下，段落帶時間戳）。輸出 .md，保留原始字句與段落、輕度清理。
   當用戶說「整理成短文」「整理成文字稿」「把錄音整理成文章」「逐字整理」「不要做字幕」「最接近原話」
   「把這段語音整理成文章」「中英對照」「英文影片做對照」，或給一個錄音/演講音檔、
@@ -22,12 +23,13 @@ mutating: true
 
 # speech-to-prose — 語音 → 忠於原話的整理短文
 
-把講者的錄音整理成一篇**保留原始字句與段落**的繁體中文短文。與 `srt` 的根本差異：srt 產出帶逐句時間軸的 SRT 字幕並走重型字幕校正管線；本技能產出**流暢散文（非 SRT 結構）**，核心是把雙路 ASR 融成忠於原話的可讀文章——每段開頭附**段落級大概時間戳**方便對照影片（非逐句字幕時間軸）。
+把講者的錄音整理成一篇**保留原始字句與段落**的繁體中文短文。與 `srt` 的根本差異：srt 產出帶逐句時間軸的 SRT 字幕並走重型字幕校正管線；本技能產出**流暢散文（非 SRT 結構）**，核心是把逐字稿整理成忠於原話的可讀文章——逐字稿優先取來源自帶的人工字幕，沒有才跑雙路 ASR。每段開頭附**段落級大概時間戳**方便對照影片（非逐句字幕時間軸）。
 
 ## Contract（保證）
 
 - 輸出一份 `.md` 短文，**忠於講者原始用詞與語感**，只做輕度清理（補標點、修 ASR 錯字、修英文/術語、分段、刪純贅詞），**不摘要、不改寫語意、不正規化口語**。
-- 中文影音用**雙路 ASR 交叉比對**（Breeze 主 + VibeVoice 輔）提高術語與英文正確率。
+- **來源自帶人工逐字稿時優先用它**（CC 路徑，Step 0.5）：省掉完整 ASR，且術語與英文本來就正確。但必須通過選軌、結構守門與**內容比對**三關才採用，任一關不過就安靜落回 ASR——CC 只是加速，ASR 才是保底的正確路徑。
+- 沒有可用 CC 時，中文影音用**雙路 ASR 交叉比對**（Breeze 主 + VibeVoice 輔）提高術語與英文正確率。
 - **英文（非中文）影音預設產「中英對照版」**：英文（來源語）在上、繁中忠實翻譯在下，每段帶時間戳（見 Step 0.5 / 英文分支）。用戶明確只要純中文可覆寫。
 - 通過**散文品質 gate**（coverage 不足會警示）才算完成。
 - **不確定的專有名詞經「內部交叉比對＋有界查證」後才修正**（Step 3.5）：查證未收斂者保留〔註：…〕標記，絕不憑單一外部搜尋結果自信改詞。
@@ -46,9 +48,20 @@ mutating: true
 
 預設 faithful。除非用戶明說，不要往 summary 漂。
 
+## 逐字稿來源（兩條路，CC 優先）
+
+| 來源 | 何時 | 產出 | 誰負責 |
+|---|---|---|---|
+| **CC（來源自帶人工逐字稿）** | Step 0.5 的 ③④ 都通過 | `$WORK/cc.<lang>.srt` | 本技能自有 `cc_probe.py` + `cc_verify_windows.py` |
+| **ASR** | 沒有 CC，或 CC 未通過任一關 | `<檔名>.srt` / `<檔名>_vibevoice.srt` / `<檔名>_en.srt` | 重用 `srt` 技能（見下方 Adapter Contract） |
+
+兩條路之後匯流到 Step 2，差異見「CC 路徑分歧」表。**fail-open 方向**：CC 相關的所有拒收都安靜落回 ASR，
+因為 ASR 是既有的正確路徑、CC 只是加速。（注意這與 Step 3b `--local` 的 fail-closed 方向相反：
+那邊管的是「不准偷上雲」，這邊管的是「轉錄來源選擇」，兩者是不同的東西。）
+
 ## ASR Adapter Contract（重用 srt 的 ASR，不複製）
 
-本技能不自己實作 ASR，重用 `srt` 技能的腳本。依賴點（srt 變動時這裡要同步）：
+沒有可用 CC 時走這裡。本技能不自己實作 ASR，重用 `srt` 技能的腳本。依賴點（srt 變動時這裡要同步）：
 
 ```bash
 SRT_SKILL_DIR="${SRT_SKILL_DIR:-$HOME/.claude/skills/srt}"
@@ -75,14 +88,100 @@ mkdir -p "$WORK"
 
 > ⚠️ 工作目錄會累積原音檔等大型媒體檔。若 `${DATA_DIR}` 位於 git repo 內，建議把 `prose/` 實體目錄放到 repo 外、原位置以 symlink 連回（skill 路徑不變、媒體不進 git），並在 repo 的 `.gitignore` 加上該路徑作為 backstop。若你的環境已這樣設置，不要把 symlink「修正」回真目錄。
 
-### Step 0.5：語言偵測 → 決定分支
+### Step 0.5：來源逐字稿與語言判定（四步，順序不可換）
 
-- **YouTube**：`yt-dlp --skip-download --print "%(language)s" "<url>"`。
-- **本地檔**：無法從 metadata 判斷時，跑 mlx_whisper 前 30 秒自動偵測，或直接聽/看內容判斷。
-- **語言為 `zh*` → 中文分支**（Step 1 雙路 ASR，原流程，產繁中散文）。
-- **語言為非中文（en 等）→ 英文/對照分支**（走下方「英文分支」，**預設產中英對照版**）。用戶明確只要純中文散文才不做對照。
+YouTube 來源可能**自帶人工逐字稿**。有可用的就跳過 ASR（CC 路徑），沒有才跑 ASR。
+四步的順序是硬約束：`%(language)s` 實測常為 null，先定分支會卡死，所以「列候選 → 定語言 → 選軌」不能倒過來。
+
+**① 列候選軌**（本地檔、非 YouTube 來源直接跳到 Step 1）
+
+```bash
+yt-dlp --skip-download --no-playlist --no-warnings -J "<url>" \
+  | python3 -c "import json,sys; print(list(json.load(sys.stdin).get('subtitles') or {}))"
+```
+
+空 → 沒有候選，走 Step 1 ASR。
+
+> ⚠️ **只看 `subtitles`，不看 `automatic_captions`**。後者是機器聽寫，品質等同或劣於本地 ASR。
+> 且它的枚舉會隨 yt-dlp 選到的 player client 變動（實測同一支影片 `--list-subs` 列 160 種、`-J` 回 0），
+> **不得**用它的空值推論「這支沒字幕」。
+> 另注意 `subtitles` 只是**候選集**：yt-dlp 的判準僅是 `kind != 'asr'`，裡面可能混有翻譯軌、
+> forced 軌、對應非主音軌的字幕。要靠 ②③④ 三關才能確定可用。
+
+**② 定口說語言**（優先序：用戶明示 > 可信 metadata > 音訊 LID）
+
+```bash
+yt-dlp --skip-download --print "%(language)s" "<url>"   # 常為 NA，不可依賴
+# 都拿不到 → 抓 30 秒做 LID。省略 --language 才是自動偵測（--language None 是非法值，argparse 會拒絕）
+mlx_whisper "<30秒切片>" --model mlx-community/whisper-large-v3-mlx --output-format txt
+```
+
+> CC 文字的字元分布**不能**取代音訊 LID：「英文音訊 + 中文翻譯軌」的 CC 就是中文，
+> 字元分布看起來完全合理。要辨別原話語言只能碰音訊。
+
+語言決定分支：`zh*` → 中文分支；非中文 → 英文/對照分支（**預設產中英對照版**，用戶明確只要純中文才不做對照）。
+
+**③ 選軌 + 結構守門**
+
+```bash
+python3 "$SP_DIR/scripts/cc_probe.py" "<url>" --out-dir "$WORK" --spoken-lang "<②的語言>"
+```
+
+| exit | 意義 | 動作 |
+|---|---|---|
+| 0 | 可用，已下載 `$WORK/cc.<lang>.srt` | 進 ④ |
+| 1 | 無候選軌 | 安靜走 Step 1 ASR |
+| 2 | 有候選但拒收（語言不符／守門未過／無法唯一選軌） | 走 Step 1 ASR，**回報 envelope 的 reason** |
+| 3 | 環境或網路錯誤 | 回報；本地已有媒體才落 ASR |
+
+**讀 envelope 的 `srt_path`，不要自己 glob 目錄**（非 0 時它是 null）。
+
+**④ 內容守門（不可省）**
+
+③ 只驗**結構**——時間涵蓋、cue 密度、字元密度、時間軸合法性。一條密度正常的
+**翻譯軌／精華濃縮軌／整體 offset 軌**會全部通過。Step 4 的 coverage 也抓不到
+（散文本來就由 CC 生成，比值必然接近 1）。所以必須再比對內容：
+
+```bash
+# 需要完整音檔。不可用 yt-dlp --download-sections 切窗：切點對齊 keyframe，
+# 實測請求 25 秒實得 34.99 秒且起點不定，會讓比對靜默失準（無錯誤訊號，只看到重合度偏低）
+yt-dlp -x --audio-format m4a -o "$WORK/audio.%(ext)s" "<url>"
+DUR=$(yt-dlp --skip-download --print "%(duration)s" "<url>")
+python3 "$SP_DIR/scripts/cc_verify_windows.py" \
+    --srt "$WORK/cc.<lang>.srt" --audio "$WORK/audio.m4a" --duration "$DUR" --lang "<②的語言>"
+```
+
+| exit | 動作 |
+|---|---|
+| 0 | **CC 路徑成立** → 跳過 Step 1，進 Step 2（走下方「CC 路徑分歧」） |
+| 2 | 內容不符（回報是哪個窗、實際重合度）→ 走 Step 1 ASR |
+| 3 | 環境錯誤 → 回報；走 Step 1 ASR |
+
+> **CC 路徑不是零 ASR**：仍有一次完整音檔下載 + 3 段 20–30 秒短 ASR。
+> 相對於完整雙路（22 分鐘影片推估 16 分鐘）仍是數量級節省，但別宣稱「零 ASR」。
+
+### CC 路徑分歧（③④ 都通過才適用；其餘一律照原 ASR 流程）
+
+| 步驟 | ASR 路徑 | CC 路徑 |
+|---|---|---|
+| Step 1 | Breeze+VV／Whisper | **跳過** |
+| Step 2 | `_breeze.txt`+`_vv.txt` | `_cc.txt`（單一來源，見 Step 2） |
+| Step 3 | 雙版交叉比對 | 單版；標點負擔更重（CC 常無標點）；**剔除 SDH 標記**（`【音樂】`／`(笑)`／speaker 標籤等非原話） |
+| Step 3 分段門檻 | 「≤ ~300 行純文字」 | **改以字元數計**——CC 一行一 cue，實測 22 分鐘影片 615 行但僅 7.7k 字元，用行數會誤判成長音檔 |
+| Step 3b `--local` | 現行 | **尚不支援**（`prose_local.py` 的 `--breeze`/`--vv` 皆 required，單一 CC 餵不進去；**不得複製同一檔冒充雙路**） |
+| Step 3.5 名詞查證 | 必跑 | 降為 sidecar `items` 非空才跑；`noun_xref.py` 掃 `cc.<lang>.srt` + `_cc.txt` |
+| Step 3.9 | 必跑 | 不變 |
+| Step 4 coverage | `--asr _breeze.txt` | `--asr _cc.txt`；**偵測力下降**（自我比值），真正的內容守門在 Step 0.5 ④ |
+| Step 4.5 時間戳 | Breeze srt／`_en.srt` | `cc.<lang>.srt`；英文分支仍走 `--bilingual` |
+| Step 4.6 epub | — | 不變 |
+| Step 5 清理 | 清 `_breeze.txt`/`_vv.txt` | 清 `_cc.txt`、`audio.m4a`；**保留 `cc.<lang>.srt`**（時間戳來源） |
+
+**英文分支同樣適用**：命中英文候選軌就跳過 Whisper（`_en.txt` 改由 CC 產生），
+Step 3 中英對照照跑，並免掉英文 Whisper 的反幻覺旗標與尾段掃描。
 
 ### Step 1：雙路 ASR（中文分支，重用 srt）
+
+> 沒有候選字幕軌、或 Step 0.5 的 ③④ 任一未通過就走這裡（**正常分支，不是錯誤**）。
 
 短音檔（≤ 55 分鐘）：
 ```bash
@@ -117,8 +216,11 @@ mlx_whisper "$WORK/<檔名>.wav" --model mlx-community/whisper-large-v3-mlx --la
 
 ```bash
 SP_DIR="${SPEECH_TO_PROSE_DIR:-$HOME/.claude/skills/speech-to-prose}"
+# ASR 路徑（雙來源）
 python3 "$SP_DIR/scripts/srt_to_text.py" "$WORK/<檔名>.srt"            > "$WORK/_breeze.txt"
 python3 "$SP_DIR/scripts/srt_to_text.py" "$WORK/<檔名>_vibevoice.srt"  > "$WORK/_vv.txt"
+# CC 路徑（單一來源）
+python3 "$SP_DIR/scripts/srt_to_text.py" "$WORK/cc.<lang>.srt"         > "$WORK/_cc.txt"
 ```
 
 ### Step 3：LLM 散文整理（latent — 判斷，不是腳本）
@@ -292,11 +394,15 @@ python3 "$SP_DIR/scripts/prose_to_epub.py" "$WORK/<簡短名稱>_prose.md" --cov
 ### Step 5：交付 + 清理
 
 - 把成品 `.md`（已加戳）＋ epub（預設有；跳過 Step 4.6 時無）交付（預設複製到 `inbox/`，或用戶指定位置）。
-- 清理中間檔（`_breeze.txt`/`_vv.txt`/`_uncertain*.json`/ASR 暫存），**保留原音檔、srt（時間戳來源）、成品 .md / .epub**。
+- 清理中間檔：ASR 路徑清 `_breeze.txt`/`_vv.txt`；CC 路徑清 `_cc.txt` 與 `audio.m4a`（內容守門用完就不需要）。兩者都清 `_uncertain*.json` 與 ASR 暫存。
+- **保留原音檔、srt（時間戳來源，CC 路徑即 `cc.<lang>.srt`）、成品 .md / .epub**。
 
 ## 完成後回報
 - 成品 .md 路徑（+ epub 路徑，若有）
-- 輸入時長、ASR 引擎（Breeze + VV 是否都成功）、長音檔是否走切段
+- 輸入時長
+- **`transcription source`**：`CC(<lang>)` 或 `ASR`
+  - CC 時附：選了哪條軌與淘汰了誰、結構守門各項數值、內容守門三窗的 overlap
+  - ASR 時附：引擎（Breeze + VV 是否都成功）、長音檔是否走切段；**若曾嘗試 CC 但落回，必須說明 reason**（不得靜默）
 - coverage ratio + 任何 WARN
 - 時間戳摘要（段數/錨點/覆蓋率/首尾時間）
 - 名詞查證摘要（查證 N／修正 M／標註 K／溢出 O；有修正時附逐條 mapping＋證據層級）
@@ -306,9 +412,14 @@ python3 "$SP_DIR/scripts/prose_to_epub.py" "$WORK/<簡短名稱>_prose.md" --cov
 
 - 成品短文 `.md`（已加段落時間戳）：`${SRT_DATA_DIR}/prose/<簡短名稱>/<簡短名稱>_prose.md`（`prose/` 可為指向 repo 外的 symlink，見 Step 0），並複製一份到 `inbox/`（或用戶指定路徑）。
 - epub（預設）：同目錄 `<簡短名稱>_prose.epub`，一併交付（`--no-epub` 時不產）。
-- 中間 ASR 產物：工作目錄內，Step 5 清理（srt 保留為時間戳來源）。
+- 中間逐字稿產物：工作目錄內，Step 5 清理。**srt 保留為時間戳來源**——ASR 路徑是 `<檔名>.srt`／`<檔名>_en.srt`，CC 路徑是 `cc.<lang>.srt`。
 
 ## 邊界與限制
+- **CC 路徑不是零 ASR**：仍需下載完整音檔 + 3 段 20–30 秒短 ASR 做內容守門。省的是完整雙路 ASR，不是全部。
+- **CC 路徑的三道關卡都可能落回 ASR**，這是正常分支不是錯誤：候選軌語言不符、結構守門未過（截斷／稀疏／時間軸畸形）、內容比對未達門檻。落回時必須回報 reason。
+- **內容守門的門檻仍是 provisional**：overlap 0.5、cue／字元密度、voiced 判準都只用少量樣本校準過。已知負向樣本只有「翻譯軌」一類（TED），forced／zh-CN／offset／濃縮軌尚未蒐集。
+- **內容守門只看三個窗**：窗外的局部不符抓不到，這是取樣設計的固有限制。
+- **繁簡差異靠 OpenCC 正規化**：mlx_whisper 對中文音檔輸出簡體、人工 CC 多為繁體，兩側不統一會讓合法字幕被誤拒（實測同句 overlap 僅 0.15）。opencc 不可用時對中文明確報錯，不靜默降級。
 - **段落時間戳是大概值**：錨定段誤差數秒、內插段可能微飄，但全程單調不亂序，供對照影片足夠，非逐句字幕精度。覆蓋率過低會 fail-closed（見 Step 4.5）。
 - **英文分支**：單路 Whisper（無雙路交叉比對），**反幻覺旗標必帶**（見 Step 1 英文分支；預設會幻覺迴圈吃內容，跑完必掃尾段）。中英對照為**個人研讀用途**（公開內容的私用轉錄/翻譯），成品加註勿轉散布。
 - **`--bilingual` 對齊只對每區塊首行（來源語）**，結構契約是「來源語一行在上、譯文一行在下」；譯文行不對齊不加戳，首行若中文為主會被判畸形跳過。

@@ -137,21 +137,66 @@ def _seconds(parts: tuple[str, ...]) -> float:
     return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(millis.ljust(3, "0")) / 1000
 
 
-def parse_srt(text: str) -> list[dict]:
-    """Parse cue times and text from SRT, rejecting malformed timing rows."""
-    cues = []
-    for block in re.split(r"\r?\n\s*\r?\n", text.lstrip("\ufeff").strip()):
+def _parse_srt_records(text: str) -> list[dict]:
+    records = []
+    blocks = [
+        block
+        for block in re.split(r"\r?\n\s*\r?\n", text.lstrip("\ufeff").strip("\r\n"))
+        if block.strip()
+    ]
+    for original_position, block in enumerate(blocks):
         lines = block.splitlines()
-        if len(lines) < 2 or not lines[0].strip().isdigit():
+        if len(lines) < 3 or not lines[0].strip().isdigit() or not any(line.strip() for line in lines[2:]):
             raise ValueError("malformed_srt_block")
         match = TIME_RE.match(lines[1])
         if not match:
             raise ValueError("malformed_srt_timing")
-        body = " ".join(line.strip() for line in lines[2:])
-        cues.append({"start": _seconds(match.groups()[:4]), "end": _seconds(match.groups()[4:]), "text": body})
-    if not cues:
+        start, end = _seconds(match.groups()[:4]), _seconds(match.groups()[4:])
+        if start >= end:
+            raise ValueError("malformed_srt_interval")
+        records.append(
+            {
+                "original_position": original_position,
+                "start": start,
+                "end": end,
+                "timing_line": lines[1],
+                "body_lines": lines[2:],
+                "text": " ".join(line.strip() for line in lines[2:]),
+            }
+        )
+    if not records:
         raise ValueError("no_cues")
-    return cues
+    return records
+
+
+def parse_srt(text: str) -> list[dict]:
+    """Parse non-empty SRT cues using the same structural contract as content verification."""
+    return [
+        {"start": record["start"], "end": record["end"], "text": record["text"]}
+        for record in _parse_srt_records(text)
+    ]
+
+
+def _temporal_view(cues: list[dict]) -> list[dict]:
+    """Return the stable start-time view used by guards and publication."""
+    return sorted(cues, key=lambda cue: cue["start"])
+
+
+def normalize_srt(text: str) -> tuple[str, dict]:
+    """Stable-sort cues by start while preserving timing and body lines verbatim."""
+    ordered = _temporal_view(_parse_srt_records(text))
+    moved = sum(record["original_position"] != position for position, record in enumerate(ordered))
+    newline = "\r\n" if "\r\n" in text else "\n"
+    rendered = ("\ufeff" if text.startswith("\ufeff") else "") + (newline * 2).join(
+        f"{index}{newline}{record['timing_line']}{newline}" + newline.join(record["body_lines"])
+        for index, record in enumerate(ordered, 1)
+    ) + newline
+    return rendered, {
+        "applied": moved > 0,
+        "strategy": "stable_start_v1",
+        "input_cue_count": len(ordered),
+        "moved_position_count": moved,
+    }
 
 
 def track_metrics(cues: list[dict]) -> dict:
@@ -177,19 +222,26 @@ def evaluate_guards(
     if not cues or not math.isfinite(duration) or duration <= 0:
         return {"input": {"cue_count": len(cues), "duration_sec": duration, "passed": False}}, "invalid_guard_input"
 
-    pairs = list(zip(cues, cues[1:]))
+    file_pairs = list(zip(cues, cues[1:]))
+    temporal = _temporal_view(cues)
+    temporal_pairs = list(zip(temporal, temporal[1:]))
     intervals_valid = all(cue["start"] < cue["end"] for cue in cues)
     # Ratio, not all-or-nothing: real tracks carry the occasional stray cue placed
     # out of file order. One such cue in 270 must not veto an otherwise complete
-    # track -- the reader clamps monotonically anyway.
-    non_monotonic_ratio = sum(current["start"] < previous["start"] for previous, current in pairs) / max(1, len(pairs))
+    # track; accepted tracks are normalized before publication.
+    non_monotonic_ratio = sum(
+        current["start"] < previous["start"] for previous, current in file_pairs
+    ) / max(1, len(file_pairs))
     monotonic = non_monotonic_ratio <= max_non_monotonic_ratio
-    overlap_ratio = sum(current["start"] < previous["end"] for previous, current in pairs) / max(1, len(pairs))
-    # Temporal extent, not the file-order last cue: a stray trailing cue with an
-    # early timestamp would otherwise read as "track stops at 58% of the video".
-    tail = max(cue["end"] for cue in cues) / duration
-    head = min(cue["start"] for cue in cues) / duration
-    max_gap = max((max(0.0, current["start"] - previous["end"]) for previous, current in pairs), default=0.0)
+    overlap_ratio = sum(
+        current["start"] < previous["end"] for previous, current in temporal_pairs
+    ) / max(1, len(temporal_pairs))
+    head = temporal[0]["start"] / duration
+    tail = max(cue["end"] for cue in temporal) / duration
+    max_gap = max(
+        (max(0.0, current["start"] - previous["end"]) for previous, current in temporal_pairs),
+        default=0.0,
+    )
     density = len(cues) / (duration / 60.0)
     char_density = sum(len(re.sub(r"\s+", "", cue["text"])) for cue in cues) / (duration / 60.0)
     timeline_passed = intervals_valid and monotonic and overlap_ratio <= max_overlap_ratio
@@ -250,7 +302,16 @@ def download_subtitle(url: str, lang: str, ext: str, directory: Path) -> Path:
     return paths[0]
 
 
-def _envelope(decision: str, reason: str, exit_code: int, lang: str | None, track_choice=None, guards=None, srt_path=None) -> dict:
+def _envelope(
+    decision: str,
+    reason: str,
+    exit_code: int,
+    lang: str | None,
+    track_choice=None,
+    guards=None,
+    srt_path=None,
+    normalization=None,
+) -> dict:
     return {
         "decision": decision,
         "reason": reason,
@@ -260,6 +321,12 @@ def _envelope(decision: str, reason: str, exit_code: int, lang: str | None, trac
         "guards": guards or {},
         "srt_path": srt_path,
         "window_verification": WINDOW_VERIFICATION,
+        "normalization": normalization or {
+            "applied": False,
+            "strategy": "stable_start_v1",
+            "input_cue_count": 0,
+            "moved_position_count": 0,
+        },
     }
 
 
@@ -359,6 +426,8 @@ def probe(args) -> tuple[int, dict]:
         if not LANG_RE.fullmatch(safe_lang):
             return 2, _envelope("fallback_asr", "invalid_track_language", 2, lang, choice, guards)
         final_path = out_dir / f"cc.{safe_lang}.srt"
+        normalized_srt, normalization = normalize_srt(selected_path.read_bytes().decode("utf-8"))
+        selected_path.write_text(normalized_srt, encoding="utf-8")
         # Publish must be the last fallible act: anything that can raise *after*
         # os.replace would trip the cleanup in main() and delete a same-named
         # artifact from a previous successful run that we just overwrote.
@@ -370,7 +439,9 @@ def probe(args) -> tuple[int, dict]:
         staged_path = out_dir / f".cc-probe-staged.{os.getpid()}.{safe_lang}.srt"
         os.replace(selected_path, staged_path)
         staged_paths.add(staged_path)
-        envelope = _envelope("use_cc", "usable", 0, lang, choice, guards, str(final_path))
+        envelope = _envelope(
+            "use_cc", "usable", 0, lang, choice, guards, str(final_path), normalization
+        )
         shutil.rmtree(temp_root, ignore_errors=True)
         os.replace(staged_path, final_path)
         return 0, envelope
@@ -389,8 +460,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("url")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--spoken-lang", help="known spoken BCP-47 language (overrides metadata)")
-    parser.add_argument("--min-tail-coverage", type=float, default=DEFAULT_MIN_TAIL_COVERAGE, help=f"minimum final-cue/duration ratio ({provisional})")
-    parser.add_argument("--max-head-start-ratio", type=float, default=DEFAULT_MAX_HEAD_START_RATIO, help=f"maximum first-cue/duration ratio ({provisional})")
+    parser.add_argument("--min-tail-coverage", type=float, default=DEFAULT_MIN_TAIL_COVERAGE, help=f"minimum latest-end/duration ratio ({provisional})")
+    parser.add_argument("--max-head-start-ratio", type=float, default=DEFAULT_MAX_HEAD_START_RATIO, help=f"maximum earliest-start/duration ratio ({provisional})")
     parser.add_argument("--max-gap-sec", type=float, default=DEFAULT_MAX_GAP_SEC, help=f"maximum internal subtitle gap ({provisional})")
     parser.add_argument("--min-cues-per-min", type=float, default=DEFAULT_MIN_CUES_PER_MIN, help=f"minimum cue density ({provisional})")
     parser.add_argument("--min-chars-per-min", type=float, default=DEFAULT_MIN_CHARS_PER_MIN, help=f"minimum visible-character density ({provisional})")

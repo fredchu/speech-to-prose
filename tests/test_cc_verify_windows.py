@@ -13,6 +13,12 @@ SPEC = importlib.util.spec_from_file_location(
 cc = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cc)
 
+PROBE_SPEC = importlib.util.spec_from_file_location(
+    "cc_probe_for_contract", Path(__file__).parents[1] / "scripts" / "cc_probe.py"
+)
+probe = importlib.util.module_from_spec(PROBE_SPEC)
+PROBE_SPEC.loader.exec_module(probe)
+
 
 WINDOW_TEXTS = [
     "alpha bravo charlie delta echo foxtrot golf hotel",
@@ -167,6 +173,31 @@ def test_missing_cc_cue_in_region_is_exit_2_without_asr(monkeypatch, capsys, tmp
     assert (code, envelope["decision"], envelope["reason"]) == (2, "fallback_asr", "window_1_no_cue_rich_window")
     assert called is False
     assert roots == []
+
+
+def test_empty_text_cue_matches_probe_contract_and_is_exit_2(monkeypatch, capsys, tmp_path):
+    empty_cue = "\ufeff1\r\n00:00:00,000 --> 00:00:05,000\r\n"
+    for parser in (probe.parse_srt, cc.parse_srt):
+        with pytest.raises(ValueError, match="malformed_srt_block"):
+            parser(empty_cue)
+    code, envelope, roots = run_main(
+        monkeypatch, capsys, tmp_path, WINDOW_TEXTS, srt_text=empty_cue
+    )
+    assert (code, envelope["decision"]) == (2, "fallback_asr")
+    assert envelope["reason"].startswith("invalid_srt:")
+    assert roots == []
+
+
+def test_parser_accepts_bom_crlf_fraction_variants_and_trailing_blank_blocks():
+    text = (
+        "\ufeff1\r\n00:00:01.2 --> 00:00:02,34\r\nfirst\r\nline\r\n\r\n"
+        "2\r\n00:00:03,004 --> 00:00:04.005\r\nsecond\r\n\r\n\r\n"
+    )
+    expected = [
+        {"start": 1.2, "end": 2.34, "text": "first line"},
+        {"start": 3.004, "end": 4.005, "text": "second"},
+    ]
+    assert probe.parse_srt(text) == cc.parse_srt(text) == expected
 
 
 def test_envelope_fields_and_temp_cleanup(monkeypatch, capsys, tmp_path):

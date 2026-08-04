@@ -12,6 +12,18 @@ SPEC = importlib.util.spec_from_file_location("cc_probe", Path(__file__).parents
 cc = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cc)
 
+TEXT_SPEC = importlib.util.spec_from_file_location(
+    "srt_to_text", Path(__file__).parents[1] / "scripts" / "srt_to_text.py"
+)
+srt_to_text = importlib.util.module_from_spec(TEXT_SPEC)
+TEXT_SPEC.loader.exec_module(srt_to_text)
+
+TIMESTAMP_SPEC = importlib.util.spec_from_file_location(
+    "prose_timestamp", Path(__file__).parents[1] / "scripts" / "prose_timestamp.py"
+)
+prose_timestamp = importlib.util.module_from_spec(TIMESTAMP_SPEC)
+TIMESTAMP_SPEC.loader.exec_module(prose_timestamp)
+
 
 FORMATS = [
     {"ext": ext, "name": "Chinese (Taiwan)"}
@@ -105,6 +117,11 @@ def test_parse_srt_allows_arrow_in_cue_text():
     assert cues[0]["text"] == "source --> destination"
 
 
+def test_empty_text_cue_is_structurally_invalid():
+    with pytest.raises(ValueError, match="malformed_srt_block"):
+        cc.parse_srt("1\r\n00:00:01,000 --> 00:00:03,000\r\n")
+
+
 @pytest.mark.parametrize(
     ("mutate", "reason"),
     [
@@ -153,6 +170,90 @@ def test_excessive_overlap_fails_timeline_guard():
     assert guards["timeline"]["overlap_ratio"] == 1.0
 
 
+def test_temporal_view_exposes_gap_hidden_by_file_order():
+    cues = [{"start": 980.0, "end": 984.0, "text": "isolated late cue"}] + [
+        {"start": float(start), "end": float(start + 4), "text": f"covered cue {start}"}
+        for start in range(0, 601, 8)
+    ]
+    guards, reason = cc.evaluate_guards(cues, 1000)
+    assert reason == "max_internal_gap_failed"
+    assert guards["max_internal_gap_sec"]["value"] == 376.0
+
+
+def test_one_out_of_order_cue_in_healthy_track_still_passes():
+    cues = [
+        {"start": float(start), "end": float(start + 1), "text": f"healthy cue {index}"}
+        for index, start in enumerate(range(0, 540, 2), 1)
+    ]
+    cues.append(cues.pop(156))
+    guards, reason = cc.evaluate_guards(cues, 540)
+    assert reason is None
+    assert guards["timeline"]["non_monotonic_ratio"] == pytest.approx(1 / 269, abs=1e-6)
+
+
+@pytest.mark.parametrize(("cue_count", "passes"), [(51, True), (50, False)])
+def test_non_monotonic_ratio_boundary(cue_count, passes):
+    cues = [
+        {"start": float(start), "end": float(start + 1), "text": f"boundary cue {index}"}
+        for index, start in enumerate(range(0, cue_count * 2, 2), 1)
+    ]
+    cues.append(cues.pop(cue_count // 2))
+    guards, reason = cc.evaluate_guards(cues, cue_count * 2)
+    assert guards["timeline"]["non_monotonic_ratio"] == pytest.approx(1 / (cue_count - 1), abs=1e-6)
+    assert (reason is None) is passes
+
+
+def test_raw_preserving_stable_start_normalization():
+    source = (
+        "1\n00:00:02.000 --> 00:00:03.000  X-TIMESTAMP-MAP=keep\nlate first line\nlate second line\n\n"
+        "2\n  00:00:01,000 --> 00:00:01,500\nearly\n\n"
+        "3\n00:00:02,000 --> 00:00:02,500\nsame-start second\n"
+    )
+    normalized, report = cc.normalize_srt(source)
+    assert report == {
+        "applied": True,
+        "strategy": "stable_start_v1",
+        "input_cue_count": 3,
+        "moved_position_count": 2,
+    }
+    assert normalized == (
+        "1\n  00:00:01,000 --> 00:00:01,500\nearly\n\n"
+        "2\n00:00:02.000 --> 00:00:03.000  X-TIMESTAMP-MAP=keep\nlate first line\nlate second line\n\n"
+        "3\n00:00:02,000 --> 00:00:02,500\nsame-start second\n"
+    )
+    assert cc.normalize_srt(normalized) == (
+        normalized,
+        {"applied": False, "strategy": "stable_start_v1", "input_cue_count": 3, "moved_position_count": 0},
+    )
+
+
+def test_ordered_normalization_is_not_applied():
+    source = srt_for(healthy_cues()[:3])
+    assert cc.normalize_srt(source) == (
+        source,
+        {"applied": False, "strategy": "stable_start_v1", "input_cue_count": 3, "moved_position_count": 0},
+    )
+
+
+def test_normalized_output_keeps_downstream_consumers_in_time_order(tmp_path):
+    source = srt_for(
+        [
+            {"start": 8.0, "end": 9.0, "text": "third words remain here"},
+            {"start": 0.0, "end": 1.0, "text": "first words begin here"},
+            {"start": 4.0, "end": 5.0, "text": "second words follow here"},
+        ]
+    )
+    normalized, _ = cc.normalize_srt(source)
+    path = tmp_path / "normalized.srt"
+    path.write_text(normalized, encoding="utf-8")
+    assert srt_to_text.srt_to_text(normalized).splitlines() == [
+        "first words begin here",
+        "second words follow here",
+        "third words remain here",
+    ]
+    assert [start for start, _text in prose_timestamp.parse_srt(path)] == [0.0, 4.0, 8.0]
+
+
 def run_main(monkeypatch, capsys, tmp_path, metadata, *, spoken_lang=None, downloader=None):
     monkeypatch.setattr(cc, "fetch_metadata", lambda _url: metadata)
     if downloader:
@@ -173,6 +274,7 @@ def run_main(monkeypatch, capsys, tmp_path, metadata, *, spoken_lang=None, downl
         "guards",
         "srt_path",
         "window_verification",
+        "normalization",
     }
     assert envelope["exit_code"] == code
     return code, envelope
@@ -271,6 +373,85 @@ def test_healthy_cli_atomically_publishes_srt_and_envelope(monkeypatch, capsys, 
     assert envelope["track_choice"]["language_key"] == "en"
     assert Path(envelope["srt_path"]).is_file()
     assert list(tmp_path.glob("cc.*.srt")) == [Path(envelope["srt_path"])]
+    assert envelope["normalization"] == {
+        "applied": False,
+        "strategy": "stable_start_v1",
+        "input_cue_count": 15,
+        "moved_position_count": 0,
+    }
+
+
+def test_cli_reorders_before_atomic_publish(monkeypatch, capsys, tmp_path):
+    metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": 480}
+    cues = healthy_cues(480)
+    cues.append(cues.pop(30))
+
+    def downloader(_url, _lang, _ext, directory):
+        path = directory / "source.en.srt"
+        path.write_text(srt_for(cues), encoding="utf-8")
+        return path
+
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
+    published = Path(envelope["srt_path"])
+    assert code == 0
+    assert envelope["normalization"]["applied"] is True
+    assert envelope["normalization"]["moved_position_count"] > 0
+    assert [cue["start"] for cue in cc.parse_srt(published.read_text(encoding="utf-8"))] == sorted(
+        cue["start"] for cue in cues
+    )
+
+
+def test_empty_text_cue_is_exit_2_not_environment_error(monkeypatch, capsys, tmp_path):
+    metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": 120}
+
+    def downloader(_url, _lang, _ext, directory):
+        path = directory / "source.en.srt"
+        path.write_text("1\n00:00:00,000 --> 00:00:04,000\n", encoding="utf-8")
+        return path
+
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
+    assert (code, envelope["decision"], envelope["reason"]) == (2, "fallback_asr", "timeline_invalid")
+
+
+def test_normalization_failure_preserves_preexisting_final_srt(monkeypatch, capsys, tmp_path):
+    previous = tmp_path / "cc.en.srt"
+    previous.write_text("PREV", encoding="utf-8")
+    metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": 120}
+
+    def downloader(_url, _lang, _ext, directory):
+        path = directory / "source.en.srt"
+        path.write_text(srt_for(healthy_cues()), encoding="utf-8")
+        return path
+
+    monkeypatch.setattr(cc, "normalize_srt", lambda _text: (_ for _ in ()).throw(OSError("normalize_failed")))
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
+    assert (code, envelope["reason"]) == (3, "normalize_failed")
+    assert previous.read_text(encoding="utf-8") == "PREV"
+    assert not list(tmp_path.glob(".cc-probe-*"))
+
+
+def test_final_atomic_replace_failure_preserves_preexisting_srt(monkeypatch, capsys, tmp_path):
+    previous = tmp_path / "cc.en.srt"
+    previous.write_text("PREV", encoding="utf-8")
+    metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": 120}
+
+    def downloader(_url, _lang, _ext, directory):
+        path = directory / "source.en.srt"
+        path.write_text(srt_for(healthy_cues()), encoding="utf-8")
+        return path
+
+    real_replace = cc.os.replace
+
+    def fail_final_replace(source, destination):
+        if Path(destination) == previous:
+            raise OSError("publish_failed")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(cc.os, "replace", fail_final_replace)
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
+    assert (code, envelope["reason"]) == (3, "publish_failed")
+    assert previous.read_text(encoding="utf-8") == "PREV"
+    assert not list(tmp_path.glob(".cc-probe-*"))
 
 
 def test_rejected_guard_leaves_no_final_srt(monkeypatch, capsys, tmp_path):

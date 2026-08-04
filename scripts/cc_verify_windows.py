@@ -66,9 +66,14 @@ def _seconds(parts: tuple[str, ...]) -> float:
 
 def parse_srt(text: str) -> list[dict]:
     cues = []
-    for block in re.split(r"\r?\n\s*\r?\n", text.lstrip("\ufeff").strip()):
+    blocks = [
+        block
+        for block in re.split(r"\r?\n\s*\r?\n", text.lstrip("\ufeff").strip("\r\n"))
+        if block.strip()
+    ]
+    for block in blocks:
         lines = block.splitlines()
-        if len(lines) < 3 or not lines[0].strip().isdigit():
+        if len(lines) < 3 or not lines[0].strip().isdigit() or not any(line.strip() for line in lines[2:]):
             raise ValueError("malformed_srt_block")
         match = TIME_RE.match(lines[1])
         if not match:
@@ -83,7 +88,7 @@ def parse_srt(text: str) -> list[dict]:
     # file order carries no meaning. Judging track structure belongs to cc_probe --
     # rejecting here made the two scripts disagree, and a real zh-TW track with one
     # stray out-of-order cue in 270 stalled the whole CC path with a bogus exit 3.
-    cues.sort(key=lambda cue: (cue["start"], cue["end"]))
+    cues.sort(key=lambda cue: cue["start"])
     return cues
 
 
@@ -362,7 +367,10 @@ def verify(args) -> tuple[int, dict]:
         raise RuntimeError("srt_not_readable")
     if not audio_path.is_file():
         raise RuntimeError("audio_not_readable")
-    cues = parse_srt(srt_path.read_text(encoding="utf-8"))
+    try:
+        cues = parse_srt(srt_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return 2, _envelope("fallback_asr", f"invalid_srt:{exc}", 2, min_overlap=args.min_overlap)
     if _unsupported_script(" ".join(cue["text"] for cue in cues)):
         return 2, _envelope("fallback_asr", "unsupported_cc_script:only_cjk_latin_supported", 2, min_overlap=args.min_overlap)
     nominal = calculate_windows(args.duration, args.windows, args.window_sec, args.edge_ratio)

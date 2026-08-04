@@ -128,8 +128,8 @@ def test_healthy_guards_pass_with_actual_values():
     assert guards["chars_per_min"] == {"value": 33.0, "minimum": 30.0, "passed": True}
 
 
-@pytest.mark.parametrize("text", ["", "x"])
-def test_char_density_rejects_empty_or_one_character_forced_track(text):
+@pytest.mark.parametrize("text", ["", "x", " \t\n"])
+def test_char_density_rejects_near_empty_forced_track(text):
     cues = [{**cue, "text": text} for cue in healthy_cues()]
     guards, reason = cc.evaluate_guards(cues, 120)
     assert reason == "char_density_failed"
@@ -286,9 +286,9 @@ def test_rejected_guard_leaves_no_final_srt(monkeypatch, capsys, tmp_path):
     assert not list(tmp_path.glob("cc.*.srt"))
 
 
-def test_rejected_guard_removes_preexisting_final_srt(monkeypatch, capsys, tmp_path):
-    stale = tmp_path / "cc.en.srt"
-    stale.write_text("stale", encoding="utf-8")
+def test_rejected_guard_preserves_preexisting_final_srt(monkeypatch, capsys, tmp_path):
+    previous = tmp_path / "cc.en.srt"
+    previous.write_text("PREV", encoding="utf-8")
     metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": 120}
 
     def downloader(_url, _lang, _ext, directory):
@@ -298,7 +298,39 @@ def test_rejected_guard_removes_preexisting_final_srt(monkeypatch, capsys, tmp_p
 
     code, _ = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
     assert code != 0
-    assert not stale.exists()
+    assert previous.read_text(encoding="utf-8") == "PREV"
+
+
+def test_failure_after_publish_removes_owned_final_srt(monkeypatch, capsys, tmp_path):
+    metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": 120}
+
+    def downloader(_url, _lang, _ext, directory):
+        path = directory / "source.en.srt"
+        path.write_text(srt_for(healthy_cues()), encoding="utf-8")
+        return path
+
+    real_envelope = cc._envelope
+
+    def fail_after_publish(decision, *args, **kwargs):
+        if decision == "use_cc":
+            raise RuntimeError("post_publish_failure")
+        return real_envelope(decision, *args, **kwargs)
+
+    monkeypatch.setattr(cc, "_envelope", fail_after_publish)
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
+    assert (code, envelope["reason"]) == (3, "post_publish_failure")
+    assert not (tmp_path / "cc.en.srt").exists()
+
+
+def test_parse_args_error_preserves_preexisting_final_srt(capsys, tmp_path):
+    previous = tmp_path / "cc.en.srt"
+    previous.write_text("PREV", encoding="utf-8")
+
+    code = cc.main(["url", "--out-dir", str(tmp_path), "--min-tail-coverage", "not-a-number"])
+    envelope = json.loads(capsys.readouterr().out)
+
+    assert (code, envelope["decision"]) == (3, "error")
+    assert previous.read_text(encoding="utf-8") == "PREV"
 
 
 def test_malformed_srt_is_candidate_rejection_not_environment_error(monkeypatch, capsys, tmp_path):
@@ -369,3 +401,30 @@ def test_invalid_track_language_never_reaches_downloader(monkeypatch, capsys, tm
 
     code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
     assert (code, envelope["reason"], called) == (2, "invalid_track_language", False)
+
+
+def test_same_name_publish_failure_preserves_previous_artifact(monkeypatch, capsys, tmp_path):
+    """A run that fails before its final atomic publish must not disturb a
+    same-named artifact left by a previous successful run, nor leak staging state."""
+    previous = tmp_path / "cc.en.srt"
+    previous.write_text("PREV", encoding="utf-8")
+    metadata = {"extractor_key": "Youtube", "language": "en", "subtitles": {"en": records()}, "duration": 120}
+
+    def downloader(_url, _lang, _ext, directory):
+        path = directory / "source.en.srt"
+        path.write_text(srt_for(healthy_cues()), encoding="utf-8")
+        return path
+
+    real_envelope = cc._envelope
+
+    def fail_before_publish(decision, *args, **kwargs):
+        if decision == "use_cc":
+            raise RuntimeError("post_stage_failure")
+        return real_envelope(decision, *args, **kwargs)
+
+    monkeypatch.setattr(cc, "_envelope", fail_before_publish)
+    code, envelope = run_main(monkeypatch, capsys, tmp_path, metadata, downloader=downloader)
+
+    assert (code, envelope["reason"]) == (3, "post_stage_failure")
+    assert previous.read_text(encoding="utf-8") == "PREV"
+    assert not list(tmp_path.glob(".cc-probe-*"))

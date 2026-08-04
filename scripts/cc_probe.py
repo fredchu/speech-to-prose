@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -297,8 +298,11 @@ def probe(args) -> tuple[int, dict]:
     out_dir.mkdir(parents=True, exist_ok=True)
     downloaded = {}
     metrics = {}
-    with tempfile.TemporaryDirectory(prefix=".cc-probe-", dir=out_dir) as temp_name:
-        temp_root = Path(temp_name)
+    staged_paths: set[Path] = set()
+    # mkdtemp + ignore_errors rmtree (not TemporaryDirectory): its cleanup can raise
+    # *after* a successful publish, which would then delete the just-published artifact.
+    temp_root = Path(tempfile.mkdtemp(prefix=".cc-probe-", dir=out_dir))
+    try:
         for index, key in enumerate(candidate_keys):
             if not isinstance(key, str) or not LANG_RE.fullmatch(key):
                 choice = {"reason": "invalid_track_language", "language_key": key, "ext": None, "eliminated": []}
@@ -343,8 +347,28 @@ def probe(args) -> tuple[int, dict]:
         if not LANG_RE.fullmatch(safe_lang):
             return 2, _envelope("fallback_asr", "invalid_track_language", 2, lang, choice, guards)
         final_path = out_dir / f"cc.{safe_lang}.srt"
-        os.replace(selected_path, final_path)
-        return 0, _envelope("use_cc", "usable", 0, lang, choice, guards, str(final_path))
+        # Publish must be the last fallible act: anything that can raise *after*
+        # os.replace would trip the cleanup in main() and delete a same-named
+        # artifact from a previous successful run that we just overwrote.
+        # So stage into out_dir, build the envelope, drop the temp dir, and only
+        # then swap into place -- leaving nothing but `return` after the publish.
+        # A published file has passed every guard, so it is always valid and is
+        # never auto-deleted -- only the staging copy is tracked for cleanup.
+        # The pid keeps concurrent runs on one out_dir off each other's staged path.
+        staged_path = out_dir / f".cc-probe-staged.{os.getpid()}.{safe_lang}.srt"
+        os.replace(selected_path, staged_path)
+        staged_paths.add(staged_path)
+        envelope = _envelope("use_cc", "usable", 0, lang, choice, guards, str(final_path))
+        shutil.rmtree(temp_root, ignore_errors=True)
+        os.replace(staged_path, final_path)
+        return 0, envelope
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+        for stale in staged_paths:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -363,25 +387,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = None
-    existing_artifacts: set[Path] = set()
-    code = 3
+    # No artifact cleanup here by design: probe() stages into out_dir and publishes
+    # with a single atomic os.replace as its last fallible act, so a failed run can
+    # never leave a partial cc.<lang>.srt behind, and a published one is always valid.
     try:
-        args = build_parser().parse_args(argv)
-        out_dir = Path(args.out_dir).expanduser()
-        existing_artifacts = set(out_dir.glob("cc.*.srt"))
-        code, envelope = probe(args)
+        code, envelope = probe(build_parser().parse_args(argv))
     except (CliError, OSError, RuntimeError, TypeError, ValueError) as exc:
         code = 3
         envelope = _envelope("error", str(exc), code, None)
-    finally:
-        if code and args is not None:
-            for path in existing_artifacts | set(Path(args.out_dir).expanduser().glob("cc.*.srt")):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError as exc:
-                    code = 3
-                    envelope = _envelope("error", f"artifact_cleanup_failed: {exc}", code, None)
     print(json.dumps(envelope, ensure_ascii=False, sort_keys=True))
     return code
 

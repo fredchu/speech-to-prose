@@ -131,12 +131,21 @@ python3 "$SP_DIR/scripts/cc_probe.py" "<url>" --out-dir "$WORK" --spoken-lang "<
 
 | exit | 意義 | 動作 |
 |---|---|---|
-| 0 | 可用，已下載 `$WORK/cc.<lang>.srt` | 進 ④ |
+| 0 | 可用，字幕已下載 | **先綁 `CC_SRT`（見下），再進 ④** |
 | 1 | 無候選軌 | 安靜走 Step 1 ASR |
 | 2 | 有候選但拒收（語言不符／守門未過／無法唯一選軌） | 走 Step 1 ASR，**回報 envelope 的 reason** |
 | 3 | 環境或網路錯誤 | 回報；本地已有媒體才落 ASR |
 
-**讀 envelope 的 `srt_path`，不要自己 glob 目錄**（非 0 時它是 null）。
+exit 0 後**立刻綁定路徑**，④ 與之後所有步驟都用這個變數：
+
+```bash
+CC_SRT=$(python3 -c "import json,sys; print(json.load(sys.stdin)['srt_path'])" \
+    < "$WORK/cc_probe_envelope.json")
+```
+
+> **讀 envelope 的 `srt_path`，不要自己 glob 目錄、也不要手寫 `cc.<lang>.srt`**（非 0 時它是 null）。
+> 檔名取自**候選軌的 language key**，不必然等於你傳的 `--spoken-lang`——傳 `zh` 而實際命中
+> `zh-Hant` 軌時，手寫路徑會找不到檔，導致內容守門白白失敗並落回 ASR。
 
 **④ 內容守門（不可省）**
 
@@ -150,7 +159,7 @@ python3 "$SP_DIR/scripts/cc_probe.py" "<url>" --out-dir "$WORK" --spoken-lang "<
 yt-dlp -x --audio-format m4a -o "$WORK/audio.%(ext)s" "<url>"
 DUR=$(yt-dlp --skip-download --print "%(duration)s" "<url>")
 python3 "$SP_DIR/scripts/cc_verify_windows.py" \
-    --srt "$WORK/cc.<lang>.srt" --audio "$WORK/audio.m4a" --duration "$DUR" --lang "<②的語言>"
+    --srt "$CC_SRT" --audio "$WORK/audio.m4a" --duration "$DUR" --lang "<②的語言>"
 ```
 
 | exit | 動作 |
@@ -285,9 +294,15 @@ CC 路徑的額外規則：
 - 短音檔（主 session 整理）：寫 `$WORK/_uncertain_terms.json`。
 - 長音檔分段 subagent：各段寫 `$WORK/_uncertain_seg_N.json`，**回傳文字維持純散文**；envelope 多帶 `"prose_sha256"`（該段回傳散文文字的 SHA-256），主 session 聚合時對實收文字重算比對，不符即棄（防 stale/斷點殘留）。
 
-**分派**：
-- 短音檔（單段 ≤ ~300 行純文字）→ 主 session 直接整理。
-- 長音檔 → 分段派 Sonnet subagent（每段帶前一段尾段做銜接），最後接起來；分段/銜接規則固定，不靠單次主 session 硬吞。
+**分派**（門檻依路徑不同，**別把兩者混用**）：
+
+| 路徑 | 短內容判準 |
+|---|---|
+| ASR | 單段 ≤ ~300 行純文字 |
+| **CC** | 單段 **≤ ~12,000 字元**（漢字為主時約等於 12k 字）。**不看行數**——CC 一行一條 cue，實測 22 分鐘影片 615 行但僅 7.7k 字元，用行數會把正常短音檔誤判成長音檔 |
+
+- 短內容 → 主 session 直接整理。
+- 長內容 → 分段派 Sonnet subagent（每段帶前一段尾段做銜接），最後接起來；分段/銜接規則固定，不靠單次主 session 硬吞。
 
 輸出寫到 `$WORK/<簡短名稱>_prose.md`（含標題行 + 來源/日期 meta）。
 
@@ -302,7 +317,7 @@ CC 路徑的額外規則：
 - **英文段落（faithful，輕度清理）**：合併 ASR 破碎斷句成通順段落、修明顯 ASR 錯字（人名/產品名/專有名詞先查再改，不確定用〔註：…〕）、正確標點大小寫；不摘要、不改寫。
 - **繁中翻譯（faithful，台灣用語）**：忠實翻譯該段，不摘要不加料；技術術語保留英文原文，其餘自然中文；語氣貼近講者。
 - **版面**：每個段落單元 = 一行英文（來源語）在上、一行繁中翻譯在下，單元間空行分隔。**英文與中文各自只佔一行**（段落內文不換行，用標點連貫）——這是 `prose_timestamp.py --bilingual` 的結構契約。
-- **分派**：短內容主 session 直接做；長內容（>~300 行）派 Sonnet subagent 產草稿（EN 段 + ZH 段，同上格式），主 session 校術語。
+- **分派**：短內容主 session 直接做；長內容派 Sonnet subagent 產草稿（EN 段 + ZH 段，同上格式），主 session 校術語。門檻同中文分支的路徑分流——**ASR 看 ~300 行，CC 看 ~12,000 字元不看行數**。
 - **長內容分段實務**（2026-07-16 以 1.5h 訪談實證）：(1) 句子邊界＋等字數切段，**記下各段字數偏移**；(2) 章節標題時間用「字數偏移 → srt 累計字數」映射取得（deterministic、天然單調）——**不要用文字匹配**：名詞修正後散文與 srt 的原始誤聽對不上，匹配會漏也會假中；(3) subagent 的〔註〕規定用全形冒號統一格式；(4) 名詞修正套用後必再跑一輪冗餘註清理（「X〔註：或為 X〕」型套套邏輯）。
 - **著作權**：對公開演講/影片做**個人研讀用**的轉錄+翻譯（存私人 inbox、不公開散布）屬合理個人使用；成品加註「個人研讀用，勿轉散布」。
 

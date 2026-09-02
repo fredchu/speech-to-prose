@@ -1,6 +1,6 @@
 ---
 name: speech-to-prose
-version: 0.8.0
+version: 0.9.0
 description: |
   把音檔/影片/YouTube 轉成「忠於原話的繁體中文整理短文」（不是 SRT 字幕；
   每段開頭帶對齊逐字稿的大概時間戳，預設同時輸出段落帶時間戳的 epub 電子書）。
@@ -69,9 +69,22 @@ SUBTITLE_DIR="${SRT_SKILL_DIR}/scripts"
 VV_SCRIPT="${SRT_VV_SCRIPT:-$HOME/dev/vibevoice-poc/vibevoice_asr.py}"
 TERMS="${SRT_TERMS:-$HOME/Documents/For_Claude/scripts/subtitle/srt_correct/terms_austin_v2.txt}"
 DATA_DIR="${SRT_DATA_DIR:-$HOME/Documents/For_Claude/scripts/subtitle}"
+CLOUD_ASR="${SUBTITLE_DIR}/cloud_asr.sh"        # RunPod 聽寫（srt 1.10.1+）
+ASR_ENGINE="${SRT_ASR_ENGINE:-mlx}"             # mlx（本機 Apple Silicon，預設）或 runpod
 ```
 
 消費契約：Breeze 產 `<檔名>.srt`、VibeVoice 產 `<檔名>_vibevoice.srt`（+ `_vibevoice.json`）。本技能只取其純文字，不依賴時間軸。
+
+**RunPod 聽寫（`ASR_ENGINE=runpod`）**：用戶說「用 runpod」「租 GPU 聽寫」「跑雲端 ASR」「M1 Max 不在」
+→ Step 1 改走 srt 的 `cloud_asr.sh`（開一台 RTX 4090、跑完自砍）。**只有 Step 1 聽寫上雲**，
+Step 2 起全部不變。⚠️ 名詞別混：本技能的「雲端模式」一直是指 **Step 3 用 Sonnet 整理**；
+RunPod 只換聽寫那一段，兩者互相獨立（可以 RunPod 聽寫 + `--local` 整理，也可以反過來）。
+用之前要讓用戶知道三件事（數字出自 srt SKILL）：
+- **雲端與本機聽寫結果不相等**：Breeze 差 2.07%、VibeVoice 差 10.6%，是穩定差異且不知道哪邊較對；
+  large-v3 正常語音段兩側位元組級相同（n=1）。
+- 一支 50 分鐘影片約 US$0.05-0.15；憑證讀 `RUNPOD_API_KEY` 或 `~/.config/runpod/api_key`，
+  **沒設環境變數也會讀到檔案而真的開機**，測試時要用假的 `RUNPOD_API_BASE` 擋住。
+- 收尾一律跑 `bash "${SUBTITLE_DIR}/runpod_reap.sh"` 確認沒有機器殘留。
 > 中期目標：第二個 consumer 穩定後，把 ASR 抽成 srt/speech-to-prose 共用模組。現階段呼叫 + 契約即可。
 
 ## 執行步驟
@@ -246,6 +259,16 @@ python3 "${SUBTITLE_DIR}/vv_longaudio.py" "$WORK/<檔名>" --terms "$TERMS" --te
     --output-json "$WORK/<檔名>_vibevoice.json" --output-srt "$WORK/<檔名>_vibevoice.srt"
 ```
 
+**RunPod 版（`ASR_ENGINE=runpod`）**——同樣的產物、同樣的檔名，Step 2 起不用改：
+```bash
+cd "${SUBTITLE_DIR}" && SRT_ASR_ENGINE=runpod ./subtitle.sh "$WORK/<檔名>" --breeze   # Breeze 主
+bash "$CLOUD_ASR" "$WORK/<檔名>" "$WORK" "<檔名>" zh \
+    --vv --json --terms "$TERMS" --terms-max 50                                     # VibeVoice 輔
+```
+- 兩條各開一台機器，可平行；VV 這條輸入直接給原媒體檔，不共用 subtitle.sh 那個 wav。
+- **長音檔不用切段**：cloud_asr.sh 的 VV 模式自己在雲端按靜音切、切完再接回（> 55 分鐘自動觸發）。
+- 兩條都有 US$0.5 的單次預算上限（步驟之間才檢查，最多超一個步驟）。
+
 ### Step 1（英文分支）：英文 ASR（單路 Whisper，反幻覺旗標必帶）
 
 英文用 mlx_whisper large-v3（**不跑 Breeze/VV，那是中文雙路**）。**反幻覺旗標必帶**——實測預設會在尾段/靜音處進入重複幻覺迴圈、吃掉大段內容：
@@ -258,6 +281,14 @@ mlx_whisper "$WORK/<檔名>.wav" --model mlx-community/whisper-large-v3-mlx --la
 ```
 - 產 `<檔名>_en.srt`（英文、含時間軸）。跑完**掃尾段**確認沒有重複句迴圈（幻覺徵兆：均勻 0.5s 分段 + 同句重複）；若有 → 幻覺沒壓下，調高 `--hallucination-silence-threshold` 或加 `--compression-ratio-threshold 2.4` 重跑。
 - 抽純文字：`python3 "$SP_DIR/scripts/srt_to_text.py" "$WORK/<檔名>_en.srt" > "$WORK/_en.txt"`。
+
+**RunPod 版（`ASR_ENGINE=runpod`）**：faster-whisper large-v3（CT2 FP16），同樣產 `<檔名>_en.srt`：
+```bash
+bash "$CLOUD_ASR" "$WORK/<檔名>" "$WORK" "<檔名>_en" en --largev3
+```
+- 雲端已內建 `condition_on_previous_text=False` 與 `compression_ratio_threshold=2.4`；
+  **沒有** `hallucination_silence_threshold`，所以跑完一樣要掃尾段。尾段仍幻覺 → 改本機 mlx_whisper 重跑那段。
+- 不用先抽 wav（腳本自己正規化成 16 kHz 單聲道 FLAC 再上傳）。
 
 ### Step 2：抽純文字（deterministic）
 

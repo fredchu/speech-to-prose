@@ -3,6 +3,16 @@
 All notable changes to `speech-to-prose` are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions track the `SKILL.md` frontmatter.
 
+## 0.9.0 - 2026-09-02
+
+### Features
+- **Step 1 聽寫可走 RunPod（`ASR_ENGINE=runpod`）。** 重用 srt 1.10.1 的 `cloud_asr.sh`：
+  中文分支 Breeze 走 `SRT_ASR_ENGINE=runpod ./subtitle.sh --breeze`、VibeVoice 走
+  `cloud_asr.sh --vv --json`（長音檔雲端自切，不再需要 `vv_longaudio.py`）；英文分支走
+  `cloud_asr.sh --largev3`。產物與檔名不變，Step 2 起零改動。只有聽寫上雲；本技能既有的
+  「雲端模式」（Step 3 Sonnet）與它互相獨立。SKILL.md 列出兩側結果不相等的數字、費用、
+  金鑰會自動讀檔的陷阱與收尾 reap 指令。
+
 ## 0.7.0 - 2026-07-18
 
 ### Features

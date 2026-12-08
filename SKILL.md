@@ -269,15 +269,16 @@ bash "$CLOUD_ASR" "$WORK/<檔名>" "$WORK" "<檔名>" zh \
 - **長音檔不用切段**：cloud_asr.sh 的 VV 模式自己在雲端按靜音切、切完再接回（> 55 分鐘自動觸發）。
 - 兩條都有 US$0.5 的單次預算上限（步驟之間才檢查，最多超一個步驟）。
 
-### Step 1（英文分支）：英文 ASR（單路 Whisper，反幻覺旗標必帶）
+### Step 1（英文分支）：本機 Cohere 優先，Whisper 備援
 
-英文用 mlx_whisper large-v3（**不跑 Breeze/VV，那是中文雙路**）。**反幻覺旗標必帶**——實測預設會在尾段/靜音處進入重複幻覺迴圈、吃掉大段內容：
+本機英文優先用 Cohere Transcribe 2（**不跑 Breeze/VV，那是中文雙路**）。沿用 `SRT_COHERE_PYTHON`（隔離環境 Python）與 `SRT_COHERE_MODEL`（本機模型目錄，含 config.json 與 safetensors）；兩者未設、環境損壞或推論失敗時，印一行原因，自動退回 mlx_whisper large-v3，保留 `--condition-on-previous-text False` 與 `--hallucination-silence-threshold 2`。不安裝或升級套件。Cohere 固定 `language="en"`、`transcript_mode="verbatim"`、逐字時間，不傳提示詞。時間合句保留原文，無法安全對齊就明確失敗並走備援，不靜默丟字。
+
+**只在本機 ASR 路線執行以下入口**；人工字幕通過時仍跳過，`ASR_ENGINE=runpod|vast` 仍走既有雲端命令，不呼叫此入口：
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-mlx_whisper "$WORK/<檔名>.wav" --model mlx-community/whisper-large-v3-mlx --language en \
-    --condition-on-previous-text False --hallucination-silence-threshold 2 \
-    --output-format srt --output-dir "$WORK" --output-name "<檔名>_en"
+SP_DIR="${SPEECH_TO_PROSE_DIR:-$HOME/.claude/skills/speech-to-prose}"
+python3 "$SP_DIR/scripts/transcribe_en.py" "$WORK/<檔名>.wav" --output-dir "$WORK"
 ```
 - 產 `<檔名>_en.srt`（英文、含時間軸）。跑完**掃尾段**確認沒有重複句迴圈（幻覺徵兆：均勻 0.5s 分段 + 同句重複）；若有 → 幻覺沒壓下，調高 `--hallucination-silence-threshold` 或加 `--compression-ratio-threshold 2.4` 重跑。
 - 抽純文字：`python3 "$SP_DIR/scripts/srt_to_text.py" "$WORK/<檔名>_en.srt" > "$WORK/_en.txt"`。
@@ -541,7 +542,7 @@ python3 "$SP_DIR/scripts/prose_to_epub.py" "$WORK/<簡短名稱>_prose.md" --cov
 - **內容守門只看三個窗**：窗外的局部不符抓不到，這是取樣設計的固有限制。
 - **繁簡差異靠 OpenCC 正規化**：mlx_whisper 對中文音檔輸出簡體、人工 CC 多為繁體，兩側不統一會讓合法字幕被誤拒（實測同句 overlap 僅 0.15）。opencc 不可用時對中文明確報錯，不靜默降級。
 - **段落時間戳是大概值**：錨定段誤差數秒、內插段可能微飄，但全程單調不亂序，供對照影片足夠，非逐句字幕精度。覆蓋率過低會 fail-closed（見 Step 4.5）。
-- **英文分支走 ASR 時**：單路 Whisper（無雙路交叉比對），**反幻覺旗標必帶**（見 Step 1 英文分支；預設會幻覺迴圈吃內容，跑完必掃尾段）。**走 CC 時不適用**——那些旗標是 ASR fallback 專屬，命中英文候選軌就整段跳過。中英對照為**個人研讀用途**（公開內容的私用轉錄/翻譯），成品加註勿轉散布。
+- **英文分支走 ASR 時**：本機單路 Cohere 優先，環境未設或失敗就退回帶反幻覺旗標的 Whisper（無雙路交叉比對；見 Step 1 英文分支，跑完必掃尾段）。**走 CC 時不適用**——那些旗標是 ASR fallback 專屬，命中英文候選軌就整段跳過。中英對照為**個人研讀用途**（公開內容的私用轉錄/翻譯），成品加註勿轉散布。
 - **`--bilingual` 對齊只對每區塊首行（來源語）**，結構契約是「來源語一行在上、譯文一行在下」；譯文行不對齊不加戳，首行若中文為主會被判畸形跳過。
 - **epub 需 pandoc**（`brew install pandoc`）；無 pandoc 時 epub fail-closed（回報並提示安裝），不影響 .md 產出。
 - 純音檔跳過任何畫面/投影片處理（本技能本來就不做 caption）。

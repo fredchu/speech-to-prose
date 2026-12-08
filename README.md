@@ -30,7 +30,7 @@ CC-first is **not zero-ASR**: the content gate still needs the full audio plus t
 
 **EPUB with cover** (default on; `--no-epub` to skip): a timestamped-paragraph e-book via pandoc (`scripts/prose_to_epub.py`). `--cover <img>` embeds a cover image — YouTube thumbnail for videos, show/episode artwork for podcasts — so e-readers (e.g. Apple Books) open on a real cover page instead of a near-blank title page. jpg/png only (reader compatibility), validated fail-closed: magic-byte signature, container→OPF→spine relationship chain, temp-file build with atomic replace (a failed build never clobbers an existing EPUB). Front matter is trimmed for Apple Books' recto-start pagination: no title page, nav kept out of the spine (Books builds its own TOC from the manifest), so reading flow is cover → chapter 1 with a single unavoidable blank verso after the cover — same as a print book.
 
-**Bilingual for non-Chinese audio** (default): English (or other non-Chinese) audio is transcribed with Whisper large-v3 (mandatory anti-hallucination flags) and rendered as a **source-on-top / Traditional-Chinese-below** bilingual document, timestamped per paragraph (`prose_timestamp.py --bilingual`). This is for personal study; don't redistribute copyrighted material.
+**Bilingual for non-Chinese audio** (default): Local English audio is transcribed with Cohere Transcribe 2 when configured, otherwise Whisper large-v3 (mandatory anti-hallucination flags) and rendered as a **source-on-top / Traditional-Chinese-below** bilingual document, timestamped per paragraph (`prose_timestamp.py --bilingual`). This is for personal study; don't redistribute copyrighted material.
 
 **Punctuation normalization** (deterministic, mandatory): Chinese prose gets fullwidth punctuation throughout; bilingual documents keep halfwidth on English source lines and normalize only the Chinese translation lines (`scripts/punct_normalize.py`, `--mode bilingual`). Only halfwidth punctuation adjacent to CJK characters is converted, so timestamps, URLs and pure-English sentences are naturally untouched; idempotent. Exists because LLM subagents drift between punctuation styles across segments — the script backstops the prompt contract.
 
@@ -42,7 +42,8 @@ Prose has fewer mechanical invariants than SRT, so omission and over-editing are
 
 - The [`srt`](https://github.com/fredchu/srt-skill) skill (provides the ASR backends: Breeze via `subtitle.sh`, VibeVoice). MLX / Apple Silicon for local ASR.
 - Python 3, `ffmpeg`. See `srt`'s README for the ASR stack.
-- `mlx-whisper` (Whisper large-v3) for the English/bilingual branch, and for the CC content gate's window sampling.
+- Optional local English ASR: set `SRT_COHERE_PYTHON` to an isolated Python with a compatible `mlx-audio`, and `SRT_COHERE_MODEL` to a Cohere Transcribe 2 model directory (config.json + safetensors). Run `python3 scripts/transcribe_en.py input.wav`; it produces `input_en.srt` using English verbatim mode and no prompt. Missing/broken environments or failed inference print a reason and automatically fall back to `mlx_whisper` with `--condition-on-previous-text False --hallucination-silence-threshold 2`. No packages are installed automatically. Cloud RunPod/Vast and accepted-caption paths bypass this local-only entry.
+- `mlx-whisper` (Whisper large-v3) for local English fallback, and for the CC content gate's window sampling.
 - `yt-dlp` — track probing and audio extraction for YouTube input.
 - `opencc` — Simplified/Traditional canonicalization in the CC content gate. Without it the gate fails loudly on Chinese rather than silently degrading.
 - `pandoc` — for the default EPUB output (skipped gracefully with `--no-epub`).
@@ -93,7 +94,7 @@ CC 路徑**不是零 ASR**：內容守門仍需完整音檔加三段 20-30 秒�
 
 **帶封面 EPUB**（預設開；`--no-epub` 跳過）：由帶時間戳的散文經 pandoc 產電子書（`scripts/prose_to_epub.py`）。`--cover <img>` 嵌入封面——YT 影片用縮圖、podcast 用節目/單集封面——電子書閱讀器（如 Apple Books）首開第一頁就是封面，不再是近乎空白的 title page。只收 jpg/png（閱讀器相容性），fail-closed 驗證：magic bytes 簽名、container→OPF→spine 關係鏈、temp 檔建置 + atomic replace（建置失敗絕不毀掉既有 EPUB）。前置頁已針對 Apple Books 的右手頁分頁精簡：不產題名頁、目錄 nav 移出 spine（Books 用 manifest 自建目錄 UI），閱讀流為「封面 → 第一章」，封面後僅剩一頁閱讀器強制的空白（同實體書）。
 
-**英文（非中文）影音預設產中英對照版**：用 Whisper large-v3（**反幻覺旗標必帶**）辨識，排成**來源語在上、繁中翻譯在下**、每段帶時間戳的對照文件（`prose_timestamp.py --bilingual`）。屬個人研讀用途，勿散布受著作權保護內容。
+**英文（非中文）影音預設產中英對照版**：本機英文優先用 Cohere Transcribe 2（設定 `SRT_COHERE_PYTHON` 與 `SRT_COHERE_MODEL`；verbatim、不傳提示詞），未設定或失敗自動退回 Whisper large-v3（**原反幻覺旗標保留**），並印出原因。雲端與人工字幕跳過邏輯不變。辨識後，排成**來源語在上、繁中翻譯在下**、每段帶時間戳的對照文件（`prose_timestamp.py --bilingual`）。屬個人研讀用途，勿散布受著作權保護內容。
 
 **標點正規化**（deterministic，必跑）：中文散文一律全形標點；對照版英文來源行維持半形、只正規化中文譯文行（`scripts/punct_normalize.py`，`--mode bilingual`）。只轉換與 CJK 相鄰的半形標點——時間戳、URL、純英文句天然不動；冪等。存在的原因：分段派 LLM subagent 時各段標點風格會漂移，腳本兜底、不靠 prompt 約定。
 
@@ -105,7 +106,7 @@ CC 路徑**不是零 ASR**：內容守門仍需完整音檔加三段 20-30 秒�
 
 - [`srt`](https://github.com/fredchu/srt-skill) 技能（提供 ASR 後端：Breeze `subtitle.sh`、VibeVoice）。本地 ASR 需 MLX / Apple Silicon。
 - Python 3、`ffmpeg`。ASR 技術棧見 `srt` 的 README。
-- `mlx-whisper`（Whisper large-v3）：英文／中英對照分支需要，CC 內容守門的時間窗取樣也用它。
+- `mlx-whisper`（Whisper large-v3）：本機英文 Cohere 未設定或失敗時的備援，CC 內容守門的時間窗取樣也用它。Cohere 使用獨立 Python 與模型目錄，設定方式見上方英文說明；入口為 `python3 scripts/transcribe_en.py input.wav`，產出 `input_en.srt`。
 - `yt-dlp`：YouTube 輸入的候選軌探測與音檔抽取。
 - `opencc`：CC 內容守門的繁簡正規化。缺它時對中文明確報錯，不靜默降級。
 - `pandoc`：預設 EPUB 輸出需要（`--no-epub` 時可省）。

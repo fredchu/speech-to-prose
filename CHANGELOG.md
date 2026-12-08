@@ -3,6 +3,16 @@
 All notable changes to `speech-to-prose` are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions track the `SKILL.md` frontmatter.
 
+## Unreleased
+
+### Features
+- Local English Step 1 prefers isolated Cohere Transcribe 2 via
+  `SRT_COHERE_PYTHON` / `SRT_COHERE_MODEL` (English verbatim, no prompt).
+  Missing/broken environments or unusable timing fall back to the original
+  mlx-whisper anti-hallucination command with a diagnostic. Output remains
+  `<name>_en.srt`; grouping retains text with monotonic non-overlapping cues.
+  Cloud ASR, Chinese dual ASR, and accepted-caption bypass are unchanged.
+
 ## 0.9.0 - 2026-09-02
 
 ### Features

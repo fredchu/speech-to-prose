@@ -13,6 +13,32 @@ import wave
 MIN_MS = 300
 MAX_GAP_MS = 800
 MAX_CUE_MS = 8000
+SOFT_CUE_MS = 6000
+SOFT_CHARS = 100
+
+
+def _join_text(left, right):
+    """Join independent English segments/cues, never concatenate their words.
+
+    Within a segment we keep exact slices; between segments use one space,
+    except before closing punctuation. Empty sides add no separator.
+    """
+    left, right = left.rstrip(), right.lstrip()
+    if not left or not right:
+        return left or right
+    return left + ("" if right[0] in ",.;:!?)]}" else " ") + right
+
+
+def _combined_text(parts):
+    text = ""
+    for part in parts:
+        text = _join_text(text, part)
+    return text
+
+
+def _normalized(text):
+    # Retain word boundaries: removing all whitespace would hide orNot/time.So.
+    return " ".join(text.split()).casefold()
 
 
 def _number(value):
@@ -23,24 +49,27 @@ def _number(value):
 
 
 def _anchors(text, words):
-    # Case/whitespace differences are local matching noise, not a reason to
-    # discard the entire alignment. Keep offsets into the ORIGINAL transcript.
-    positions = [i for i, c in enumerate(text) if not c.isspace()]
-    folded = "".join(text[i].lower() for i in positions)
+    # Match ORIGINAL text with whole lexical edges; 'in' must not anchor to
+    # someth[in]g when a backend word was omitted. Internal whitespace may vary.
     cursor = 0
     anchors = []
     for word in words:
-        token = "".join((word.get("text") or word.get("word", "")).lower().split())
+        token = (word.get("text") or word.get("word", "")).strip()
         if not token:
             continue
-        pos = folded.find(token, cursor)
-        if pos < 0:
+        pattern = r"\s+".join(re.escape(part) for part in token.split())
+        if token[0].isalnum():
+            pattern = r"(?<!\w)" + pattern
+        if token[-1].isalnum():
+            pattern += r"(?!\w)"
+        match = re.compile(pattern, re.IGNORECASE).search(text, cursor)
+        if match is None:
             continue
         start, end = _number(word["start"]), _number(word["end"])
         if start < 0 or end < start:
             raise ValueError("invalid Cohere word timestamp")
-        anchors.append((positions[pos], positions[pos + len(token) - 1] + 1, start, end))
-        cursor = pos + len(token)
+        anchors.append((match.start(), match.end(), start, end))
+        cursor = match.end()
     return anchors
 
 
@@ -63,20 +92,44 @@ def _segment_cues(segment, audio_end):
     if any(start < low - 100 or end > high + 100 for _, _, start, end in anchors):
         raise ValueError("Cohere word outside segment/audio bounds")
 
-    # Split ORIGINAL text at punctuation, including punctuation adjacent to
-    # missing aligned words (e.g. 哦。舉). Missing characters remain in slices.
-    boundaries = {0, len(text)}
-    boundaries.update(m.end() for m in re.finditer(r"(?:[，,。！？!?；;：:]|\.(?=\s|$))\s*", text))
+    # Only split at whitespace boundaries: ASCII punctuation inside 10,000,
+    # 12:30, URLs, contractions, etc. remains part of the original token.
+    candidates = sorted({m.end() for m in re.finditer(r"\s+", text)} | {len(text)})
+    boundaries = [0]
     base = 0
-    first_time = anchors[0][2]
-    for left, right, start, end in anchors:
-        if any(base < b <= left for b in boundaries):
-            base = max(b for b in boundaries if b <= left)
-            first_time = start
-        if left > base and (left - base >= 36 or start - first_time >= 6000):
-            boundaries.add(left)
-            base, first_time = left, start
-    boundaries = sorted(boundaries)
+    while base < len(text):
+        options = []
+        for right in candidates:
+            if right <= base:
+                continue
+            matching = [a for a in anchors if a[0] < right and a[1] > base]
+            if not matching:
+                continue
+            duration = max(a[3] for a in matching) - min(a[2] for a in matching)
+            if duration > MAX_CUE_MS:
+                continue
+            chunk = text[base:right].rstrip()
+            # Sentence endings are preferred; commas are only long-clause
+            # escape hatches, never unconditional split points.
+            sentence = bool(re.search(r"[.!?][\"')\]]*$", chunk)) or right == len(text)
+            options.append((right, len(chunk), duration, sentence,
+                            bool(re.search(r"[,;:][\"')\]]*$", chunk))))
+        soft = [o for o in options if o[1] <= SOFT_CHARS and o[2] <= SOFT_CUE_MS]
+        sentences = [o for o in soft if o[3]]
+        # Let a nearby sentence end exceed the soft targets modestly instead
+        # of producing a tiny sentence cue plus an arbitrary mid-sentence cut.
+        nearby = [o for o in options if o[3] and o[1] <= 120]
+        if sentences and (sentences[-1][1] >= 40 or not nearby):
+            chosen = sentences[-1]
+        elif nearby:
+            chosen = nearby[0]
+        elif soft:
+            commas = [o for o in soft if o[4] and o[1] >= 70]
+            chosen = commas[-1] if commas else soft[-1]
+        else:
+            raise ValueError("Cohere cannot split text safely within timing bounds")
+        base = chosen[0]
+        boundaries.append(base)
     pieces = []
     leading = ""
     for left, right in zip(boundaries, boundaries[1:]):
@@ -124,13 +177,13 @@ def sentence_cues(segments, audio_duration=None):
         # Short/overlapped text may merge, but never stretch across long silence.
         if previous and cue[0] - previous[1] <= MAX_GAP_MS and max(previous[1], cue[1]) - previous[0] <= MAX_CUE_MS:
             previous[1] = max(previous[1], cue[1])
-            previous[2] += cue[2]
+            previous[2] = _join_text(previous[2], cue[2])
             del cues[i]
             continue
         if following and following[0] - cue[1] <= MAX_GAP_MS and max(cue[1], following[1]) - cue[0] <= MAX_CUE_MS:
             following[0] = min(cue[0], following[0])
             following[1] = max(cue[1], following[1])
-            following[2] = cue[2] + following[2]
+            following[2] = _join_text(cue[2], following[2])
             following[3] = min(cue[3], following[3])
             del cues[i]
             continue
@@ -144,9 +197,11 @@ def sentence_cues(segments, audio_duration=None):
         i += 1
     if any(a[1] > b[0] for a, b in zip(cues, cues[1:])):
         raise ValueError("Cohere cue overlap remains")
-    if "".join(c[2] for c in cues) != "".join(s.get("text", "").strip() for s in segments):
-        raise ValueError("Cohere transcript content changed during grouping")
-    return [(start, end, text) for start, end, text, _, _ in cues]
+    if _normalized(_combined_text(c[2] for c in cues)) != _normalized(
+        _combined_text(s.get("text", "") for s in segments)
+    ):
+        raise ValueError("Cohere transcript content/word boundaries changed during grouping")
+    return [(start, end, text.strip()) for start, end, text, _, _ in cues]
 
 
 def timestamp(ms):
@@ -165,18 +220,25 @@ def main():
     model = Path(args.model)
     if not model.is_dir() or not (model / "config.json").is_file() or not any(model.glob("*.safetensors")):
         parser.error("Cohere model directory must contain config.json and safetensors weights")
+    # WAV is the local entry's contract; reject other formats before importing
+    # or loading the model, rather than wasting a complete inference first.
+    try:
+        with wave.open(args.audio) as audio:
+            duration = audio.getnframes() / audio.getframerate()
+    except (wave.Error, EOFError, OSError) as exc:
+        parser.error(f"Cohere English input must be a readable WAV: {exc}")
     from mlx_audio.stt import load
 
     result = load(str(model)).generate(args.audio, language="en", transcript_mode="verbatim", word_timestamps=True)
-    with wave.open(args.audio) as audio:
-        duration = audio.getnframes() / audio.getframerate()
     cues = sentence_cues(result.segments, duration)
     if not cues:
+        # Deliberate failover even for silence: an empty backend result cannot
+        # establish whether speech was missed. Whisper keeps anti-hallucination
+        # flags, but silence still needs review (documented tradeoff).
         raise ValueError("Cohere returned no usable timestamped transcript")
     # Check the overall transcript too: segment grouping alone cannot detect
     # text that the backend omitted from its segment list.
-    normalize = lambda text: "".join(text.split()).casefold()
-    if normalize(result.text) != normalize("".join(c[2] for c in cues)):
+    if _normalized(result.text) != _normalized(_combined_text(c[2] for c in cues)):
         raise ValueError("Cohere transcript and timestamped segments disagree")
     Path(args.output).write_text("\n\n".join(
         f"{i}\n{timestamp(start)} --> {timestamp(end)}\n{text}"

@@ -17,7 +17,8 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
     # Never accidentally turn an explicitly cloud-selected run into local ASR.
-    engine = os.environ.get("ASR_ENGINE", os.environ.get("SRT_ASR_ENGINE", "mlx"))
+    engine = (os.environ.get("ASR_ENGINE", "").strip()
+              or os.environ.get("SRT_ASR_ENGINE", "").strip() or "mlx").lower()
     if engine in {"runpod", "vast"}:
         parser.error("cloud ASR bypasses transcribe_en.py; use the existing cloud_asr.sh command")
     if not args.audio.is_file():
@@ -46,12 +47,17 @@ def main():
             except OSError as exc:
                 reason = f"Cohere environment unavailable ({exc})"
     print(f"Falling back to mlx_whisper: {reason}", file=sys.stderr, flush=True)
-    return subprocess.run([
-        "mlx_whisper", str(args.audio),
-        "--model", "mlx-community/whisper-large-v3-mlx", "--language", "en",
-        "--condition-on-previous-text", "False", "--hallucination-silence-threshold", "2",
-        "--output-format", "srt", "--output-dir", str(output_dir), "--output-name", name,
-    ], check=False).returncode
+    try:
+        return subprocess.run([
+            "mlx_whisper", str(args.audio),
+            "--model", "mlx-community/whisper-large-v3-mlx", "--language", "en",
+            "--condition-on-previous-text", "False", "--hallucination-silence-threshold", "2",
+            "--output-format", "srt", "--output-dir", str(output_dir), "--output-name", name,
+        ], check=False).returncode
+    except OSError as exc:
+        print(f"Cannot run mlx_whisper: {exc}; install mlx-whisper and add its executable "
+              "directory to PATH (commonly $HOME/.local/bin).", file=sys.stderr)
+        return 127
 
 
 if __name__ == "__main__":

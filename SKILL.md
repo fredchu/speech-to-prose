@@ -271,7 +271,7 @@ bash "$CLOUD_ASR" "$WORK/<檔名>" "$WORK" "<檔名>" zh \
 
 ### Step 1（英文分支）：本機 Cohere 優先，Whisper 備援
 
-本機英文優先用 Cohere Transcribe 2（**不跑 Breeze/VV，那是中文雙路**）。沿用 `SRT_COHERE_PYTHON`（隔離環境 Python）與 `SRT_COHERE_MODEL`（本機模型目錄，含 config.json 與 safetensors）；兩者未設、環境損壞或推論失敗時，印一行原因，自動退回 mlx_whisper large-v3，保留 `--condition-on-previous-text False` 與 `--hallucination-silence-threshold 2`。不安裝或升級套件。Cohere 固定 `language="en"`、`transcript_mode="verbatim"`、逐字時間，不傳提示詞。時間合句保留原文，無法安全對齊就明確失敗並走備援，不靜默丟字。
+本機英文優先用 Cohere Transcribe 2（**不跑 Breeze/VV，那是中文雙路**）。沿用 `SRT_COHERE_PYTHON`（隔離環境 Python）與 `SRT_COHERE_MODEL`（本機模型目錄，含 config.json 與 safetensors）；兩者未設、環境損壞或推論失敗時，印一行原因，自動退回 mlx_whisper large-v3，保留 `--condition-on-previous-text False` 與 `--hallucination-silence-threshold 2`。不安裝或升級套件。Cohere 固定 `language="en"`、`transcript_mode="verbatim"`、逐字時間，不傳提示詞。時間合句保留英文詞界與段內原文，優先句末；長句以約 100 字元／6 秒為軟門檻、8 秒為硬上限，再依逗號或詞界切分，不拆數字／時間／URL。輸入契約為 WAV，格式檢查在載入模型前執行。無法安全對齊就明確失敗並走備援，不靜默丟字。空結果（包含純靜音）也刻意退回 Whisper，避免把漏辨識當無語音；保留原反幻覺旗標，但仍須人工檢查靜音／尾段。Whisper 不在 PATH 時會清楚報錯並回傳非零碼。
 
 **只在本機 ASR 路線執行以下入口**；人工字幕通過時仍跳過，`ASR_ENGINE=runpod|vast` 仍走既有雲端命令，不呼叫此入口：
 

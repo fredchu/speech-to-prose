@@ -13,6 +13,15 @@ All notable changes to `speech-to-prose` are documented here. Format loosely fol
   `<name>_en.srt`; grouping retains text with monotonic non-overlapping cues.
   Cloud ASR, Chinese dual ASR, and accepted-caption bypass are unchanged.
 
+### Fixes
+- Preserve English word boundaries when merging across model segments; validate
+  whitespace-normalized word sequences instead of ignoring all whitespace.
+- Prefer English sentence endings and ~100-character / 6-second soft targets
+  (8-second hard limit), without splitting numeric punctuation, URLs or words.
+- Normalize local engine guards (empty values, whitespace, case), diagnose
+  non-WAV inputs before model loading, and report missing Whisper without a
+  traceback. Empty/silent Cohere-result fallback is explicitly documented.
+
 ## 0.9.0 - 2026-09-02
 
 ### Features

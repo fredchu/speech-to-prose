@@ -42,7 +42,7 @@ Prose has fewer mechanical invariants than SRT, so omission and over-editing are
 
 - The [`srt`](https://github.com/fredchu/srt-skill) skill (provides the ASR backends: Breeze via `subtitle.sh`, VibeVoice). MLX / Apple Silicon for local ASR.
 - Python 3, `ffmpeg`. See `srt`'s README for the ASR stack.
-- Optional local English ASR: set `SRT_COHERE_PYTHON` to an isolated Python with a compatible `mlx-audio`, and `SRT_COHERE_MODEL` to a Cohere Transcribe 2 model directory (config.json + safetensors). Run `python3 scripts/transcribe_en.py input.wav`; it produces `input_en.srt` using English verbatim mode and no prompt. Missing/broken environments or failed inference print a reason and automatically fall back to `mlx_whisper` with `--condition-on-previous-text False --hallucination-silence-threshold 2`. No packages are installed automatically. Cloud RunPod/Vast and accepted-caption paths bypass this local-only entry.
+- Optional local English ASR: set `SRT_COHERE_PYTHON` to an isolated Python with a compatible `mlx-audio`, and `SRT_COHERE_MODEL` to a Cohere Transcribe 2 model directory (config.json + safetensors). Add the Whisper executable directory to `PATH` first (commonly `export PATH="$HOME/.local/bin:$PATH"`), then run `python3 scripts/transcribe_en.py input.wav` (WAV input); it produces `input_en.srt` using English verbatim mode and no prompt. Missing/broken environments or failed inference print a reason and automatically fall back to `mlx_whisper` with `--condition-on-previous-text False --hallucination-silence-threshold 2`. Non-WAV input is diagnosed before loading Cohere and falls back. English cues prefer sentence endings, with roughly 100-character / 6-second soft targets and an 8-second hard limit; numbers, URLs and word boundaries are preserved. Empty Cohere results deliberately fall back too, since silence cannot be distinguished from missed speech from text alone: the original Whisper anti-hallucination flags remain, but inspect silence/tails for hallucinations. If Whisper is unavailable, the entry reports a clear error and exits nonzero. No packages are installed automatically. Cloud RunPod/Vast and accepted-caption paths bypass this local-only entry.
 - `mlx-whisper` (Whisper large-v3) for local English fallback, and for the CC content gate's window sampling.
 - `yt-dlp` — track probing and audio extraction for YouTube input.
 - `opencc` — Simplified/Traditional canonicalization in the CC content gate. Without it the gate fails loudly on Chinese rather than silently degrading.
@@ -106,7 +106,7 @@ CC 路徑**不是零 ASR**：內容守門仍需完整音檔加三段 20-30 秒�
 
 - [`srt`](https://github.com/fredchu/srt-skill) 技能（提供 ASR 後端：Breeze `subtitle.sh`、VibeVoice）。本地 ASR 需 MLX / Apple Silicon。
 - Python 3、`ffmpeg`。ASR 技術棧見 `srt` 的 README。
-- `mlx-whisper`（Whisper large-v3）：本機英文 Cohere 未設定或失敗時的備援，CC 內容守門的時間窗取樣也用它。Cohere 使用獨立 Python 與模型目錄，設定方式見上方英文說明；入口為 `python3 scripts/transcribe_en.py input.wav`，產出 `input_en.srt`。
+- `mlx-whisper`（Whisper large-v3）：本機英文 Cohere 未設定或失敗時的備援，CC 內容守門的時間窗取樣也用它。Cohere 使用獨立 Python 與模型目錄，設定方式見上方英文說明；先將 Whisper 執行檔目錄加入 PATH（常見為 `export PATH="$HOME/.local/bin:$PATH"`），再跑 `python3 scripts/transcribe_en.py input.wav`（WAV 輸入），產出 `input_en.srt`。空結果（包含純靜音）刻意退回帶原反幻覺旗標的 Whisper，避免把漏辨識誤認為無語音；靜音與尾段仍須檢查幻覺。
 - `yt-dlp`：YouTube 輸入的候選軌探測與音檔抽取。
 - `opencc`：CC 內容守門的繁簡正規化。缺它時對中文明確報錯，不靜默降級。
 - `pandoc`：預設 EPUB 輸出需要（`--no-epub` 時可省）。

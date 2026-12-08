@@ -1,6 +1,6 @@
 ---
 name: speech-to-prose
-version: 0.9.0
+version: 0.10.0
 description: |
   把音檔/影片/YouTube 轉成「忠於原話的繁體中文整理短文」（不是 SRT 字幕；
   每段開頭帶對齊逐字稿的大概時間戳，預設同時輸出段落帶時間戳的 epub 電子書）。

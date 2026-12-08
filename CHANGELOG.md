@@ -3,7 +3,7 @@
 All notable changes to `speech-to-prose` are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions track the `SKILL.md` frontmatter.
 
-## Unreleased
+## 0.10.0 - 2026-12-08
 
 ### Features
 - Local English Step 1 prefers isolated Cohere Transcribe 2 via

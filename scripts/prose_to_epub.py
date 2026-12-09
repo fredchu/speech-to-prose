@@ -182,6 +182,8 @@ def main():
     ap.add_argument("--title")
     ap.add_argument("--author", default="speech-to-prose")
     ap.add_argument("--cover")
+    ap.add_argument("--split-level", type=int, default=2, choices=[1, 2],
+                    help="2＝每個 ## 小節一章（預設）；1＝整篇一章，## 小節只做目錄錨點")
     args = ap.parse_args()
 
     try:
@@ -241,11 +243,13 @@ def main():
             os.close(fd)
             cmd = [
                 "pandoc", args.md, "-o", temp_path,
+                # 小節錨點用英數（section-1…）：中文錨點在部分閱讀器會被正規化成等長底線而撞名
+                "-f", "markdown+ascii_identifiers",
                 "--metadata", f"title={title}",
                 "--metadata", f"author={args.author}",
                 "--metadata", "lang=zh-TW",
                 "--toc",                 # 產生目錄
-                "--split-level=2",       # 以 ## 章節標題切分成獨立章節（無 ## 時優雅退化為單章）
+                f"--split-level={args.split_level}",  # 2：以 ## 切成獨立章節；1：整篇一章，## 只當目錄錨點
                 # 題名頁不進 spine（標題已在封面與 metadata）；Apple Books 翻頁模式
                 # 每個 spine 文件強制從右手頁開始，前置頁越多、開頭空白頁越多
                 "--epub-title-page=false",

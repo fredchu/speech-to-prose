@@ -70,11 +70,15 @@ VV_SCRIPT="${SRT_VV_SCRIPT:-$HOME/dev/vibevoice-poc/vibevoice_asr.py}"
 TERMS="${SRT_TERMS:-$HOME/Documents/For_Claude/scripts/subtitle/srt_correct/terms_austin_v2.txt}"
 DATA_DIR="${SRT_DATA_DIR:-$HOME/Documents/For_Claude/scripts/subtitle}"
 CLOUD_ASR="${SUBTITLE_DIR}/cloud_asr.sh"        # RunPod 聽寫（srt 1.10.1+）
-ASR_ENGINE="${SRT_ASR_ENGINE:-mlx}"             # mlx（本機 Apple Silicon，預設）或 runpod
+ASR_ENGINE="${SRT_ASR_ENGINE:-mlx}"             # mlx（本機 Apple Silicon，預設）、runpod 或 vast
 ```
 
 消費契約：Breeze 產 `<檔名>.srt`、VibeVoice 產 `<檔名>_vibevoice.srt`（+ `_vibevoice.json`）。本技能只取其純文字，不依賴時間軸。
 
+**Vast.ai 聽寫（`ASR_ENGINE=vast`，2026-09-03 起）**：用戶說「用 vast」「上 vast.ai」→ 跟 RunPod 同一支 `cloud_asr.sh`，
+呼叫時帶 `CLOUD_ASR_PROVIDER=vast`（subtitle.sh 的 `--engine=vast` 會自己帶）；憑證 `VAST_API_KEY` 或
+`~/.config/vastai/vast_api_key`，需要 `vastai` CLI 且帳號已掛 SSH 公鑰。5090 約 0.35–0.45 美元／小時，
+起不來會自動換主機。細節見 srt SKILL.md 的 Vast.ai 段。
 **RunPod 聽寫（`ASR_ENGINE=runpod`）**：用戶說「用 runpod」「租 GPU 聽寫」「跑雲端 ASR」「M1 Max 不在」
 → Step 1 改走 srt 的 `cloud_asr.sh`（開一台 RTX 4090、跑完自砍）。**只有 Step 1 聽寫上雲**，
 Step 2 起全部不變。⚠️ 名詞別混：本技能的「雲端模式」一直是指 **Step 3 用 Sonnet 整理**；
@@ -247,9 +251,9 @@ TRANSCRIPT_SOURCE="ASR"
 ```bash
 cd "${SUBTITLE_DIR}" && ./subtitle.sh "$WORK/<檔名>" --breeze        # Breeze 主
 cd "$WORK" && python3 "$VV_SCRIPT" "$WORK/<檔名>" --terms "$TERMS" --terms-max 50 --json \
-    --output "$WORK/<檔名>_vibevoice.srt"                            # VibeVoice 輔（平行）
+    --output "$WORK/<檔名>_vibevoice.srt"                            # VibeVoice 輔（等 Breeze 跑完才開）
 ```
-兩者可平行（Breeze + VV 是 srt 標準平行組合）。
+**本地兩者不可同時跑，先跑完 Breeze 再跑 VV**：兩者都把音檔轉成同一個 `<檔名>.wav`，subtitle.sh 收尾會刪掉它，同時跑會讀到截斷或被刪的檔（srt 技能 GPU 互斥表，已出事兩次）。只有雲端 VV（`cloud_asr.sh --vv`）可與本地 Breeze 同時跑。
 
 ⚠️ **輸入檔不可以是 .wav**：subtitle.sh 會把輸入轉成**同名** 16kHz wav，.wav 輸入等於 ffmpeg 原地覆寫自己、直接失敗（2026-07-16 實測，且失敗後外層腳本沒 set -e 會假裝成功——確認產物 srt 存在才算數）。來源是 wav 先轉 m4a（`ffmpeg -i in.wav -c:a aac in.m4a`），YouTube 下載直接用 `-x --audio-format m4a`。
 

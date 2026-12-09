@@ -3,6 +3,25 @@
 All notable changes to `speech-to-prose` are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions track the `SKILL.md` frontmatter.
 
+## 0.11.0 - 2026-12-10
+
+### Features
+- `prose_to_epub.py --split-level {1,2}`: `1` keeps the whole piece as one chapter
+  with `##` sections as TOC anchors only (single podcast episodes); default `2`
+  is unchanged. Section anchors are now ASCII (`ascii_identifiers`) so readers
+  that normalize CJK anchors into identical underscores no longer collide.
+- New `scripts/prose_to_vtt.py`: splits finished prose into sentences and times
+  each against the transcript SRT, emitting WebVTT whose text equals the book
+  text, for read-along readers that highlight by matching subtitle text. Reports
+  a match ratio.
+
+### Documentation
+- Step 1: local Breeze and VibeVoice must run one after the other, not in
+  parallel — both write the same `<name>.wav` and `subtitle.sh` deletes it on
+  cleanup (matches the srt skill's GPU exclusivity table). Only cloud VV may run
+  alongside local Breeze.
+- Document `ASR_ENGINE=vast` (`CLOUD_ASR_PROVIDER=vast`) for Step 1.
+
 ## 0.10.0 - 2026-12-08
 
 ### Features
